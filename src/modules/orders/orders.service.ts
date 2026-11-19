@@ -94,6 +94,9 @@ export class OrdersService {
       throw new AddressNotFoundException();
     }
 
+    // Re-trying checkout must not leave earlier unpaid orders for the same listing payable.
+    await this.payments.abandonPendingOrders(buyerId, uniqueListingIds);
+
     const order = await this.prisma.$transaction(async (tx) => {
       const listings = await tx.listing.findMany({
         where: { id: { in: uniqueListingIds } },
@@ -164,10 +167,14 @@ export class OrdersService {
       return { created, totals };
     });
 
-    const intent = await this.payments.createIntentForOrder(
-      order.created.id,
-      order.totals.totalAed,
-    );
+    let checkout;
+    try {
+      checkout = await this.payments.startCheckout(buyerId, order.created.id);
+    } catch (err) {
+      // Stripe unreachable / not configured: don't leave an unpayable order behind.
+      await this.payments.abandonOrder(order.created.id, 'Checkout could not be started');
+      throw err;
+    }
 
     return {
       orderId: order.created.id,
@@ -175,7 +182,9 @@ export class OrdersService {
       subtotalAed: order.totals.subtotalAed.toFixed(2),
       commissionAed: order.totals.commissionAed.toFixed(2),
       totalAed: order.totals.totalAed.toFixed(2),
-      clientSecret: intent.clientSecret,
+      /** Stripe-hosted payment page — the client redirects the buyer here. */
+      checkoutUrl: checkout.url,
+      checkoutExpiresAt: checkout.expiresAt,
     };
   }
 

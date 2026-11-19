@@ -1,12 +1,28 @@
 import { DomainException } from '../../common/errors/domain-exception';
 
-export class PaymentDevConfirmUnavailableException extends DomainException {
+export class PaymentNotConfiguredException extends DomainException {
   constructor() {
     super(
-      'PAYMENT_DEV_CONFIRM_UNAVAILABLE',
-      'Dev payment confirm is only available in mock mode',
-      404,
+      'PAYMENT_NOT_CONFIGURED',
+      'Payments are not available right now',
+      503,
     );
+  }
+}
+
+export class PaymentProviderException extends DomainException {
+  constructor() {
+    super(
+      'PAYMENT_PROVIDER_ERROR',
+      'The payment provider could not process this request. Please try again',
+      502,
+    );
+  }
+}
+
+export class PaymentWebhookInvalidException extends DomainException {
+  constructor(message = 'Invalid Stripe webhook') {
+    super('PAYMENT_WEBHOOK_INVALID', message, 400);
   }
 }
 
@@ -28,6 +44,16 @@ export class PaymentOrderNotPendingException extends DomainException {
       'PAYMENT_ORDER_NOT_PENDING',
       'Order is not awaiting payment',
       409,
+    );
+  }
+}
+
+export class PaymentAmountMismatchException extends DomainException {
+  constructor() {
+    super(
+      'PAYMENT_AMOUNT_MISMATCH',
+      'Order total does not match its items',
+      500,
     );
   }
 }

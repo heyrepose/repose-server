@@ -1,178 +1,216 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { randomUUID } from 'crypto';
 import Stripe from 'stripe';
 import type { AppConfig } from '../../config/configuration';
-import { DomainException } from '../../common/errors/domain-exception';
 import { toFils } from '../orders/money.util';
 import {
+  CheckoutSessionResult,
+  CheckoutSessionState,
   ConstructedWebhookEvent,
+  CreateCheckoutSessionInput,
   CreateConnectOnboardingInput,
   CreateConnectOnboardingResult,
-  CreatePaymentIntentInput,
-  CreatePaymentIntentResult,
   CreatePayoutInput,
   PaymentProvider,
 } from './payment-provider.interface';
+import {
+  PaymentNotConfiguredException,
+  PaymentProviderException,
+  PaymentWebhookInvalidException,
+} from './payments.errors';
 
+/**
+ * Stripe is the only provider and there is no mock: with no STRIPE_SECRET_KEY every
+ * operation fails with 503 PAYMENT_NOT_CONFIGURED instead of pretending to succeed.
+ */
 @Injectable()
 export class StripePaymentProvider implements PaymentProvider {
   private readonly logger = new Logger(StripePaymentProvider.name);
   private readonly stripe: Stripe | null;
   private readonly webhookSecret: string | undefined;
-  private readonly mock: boolean;
 
   constructor(private readonly config: ConfigService<AppConfig, true>) {
     const secret = this.config.get('STRIPE_SECRET_KEY', { infer: true });
-    this.webhookSecret = this.config.get('STRIPE_WEBHOOK_SECRET', {
-      infer: true,
-    });
-    this.mock = !secret;
-    this.stripe = secret
-      ? new Stripe(secret, { apiVersion: '2025-02-24.acacia' })
-      : null;
-    if (this.mock) {
+    this.webhookSecret = this.config.get('STRIPE_WEBHOOK_SECRET', { infer: true });
+    this.stripe = secret ? new Stripe(secret, { apiVersion: '2025-02-24.acacia' }) : null;
+    if (!this.stripe) {
+      this.logger.warn('STRIPE_SECRET_KEY is not set — payment endpoints will return 503');
+    } else if (!this.webhookSecret) {
       this.logger.warn(
-        'STRIPE_SECRET_KEY missing — using mock payment provider for local dev',
+        'STRIPE_WEBHOOK_SECRET is not set — Stripe webhooks will be rejected. ' +
+          'Locally: install the Stripe CLI, run `node scripts/stripe-listen.cjs`, and set STRIPE_WEBHOOK_SECRET ' +
+          'to the secret from `stripe listen --print-secret`.',
       );
     }
   }
 
-  isMock(): boolean {
-    return this.mock;
+  private client(): Stripe {
+    if (!this.stripe) throw new PaymentNotConfiguredException();
+    return this.stripe;
   }
 
-  async createPaymentIntent(
-    input: CreatePaymentIntentInput,
-  ): Promise<CreatePaymentIntentResult> {
-    if (this.mock || !this.stripe) {
-      const id = `pi_mock_${input.orderId.replace(/-/g, '').slice(0, 16)}`;
+  /** Logs the Stripe error (never returned to clients) and surfaces a generic 502. */
+  private fail(action: string, err: unknown): never {
+    this.logger.error(`Stripe ${action} failed: ${(err as Error).message}`);
+    throw new PaymentProviderException();
+  }
+
+  async createCheckoutSession(
+    input: CreateCheckoutSessionInput,
+  ): Promise<CheckoutSessionResult> {
+    const stripe = this.client();
+    try {
+      const session = await stripe.checkout.sessions.create(
+        {
+          mode: 'payment',
+          client_reference_id: input.orderId,
+          metadata: { orderId: input.orderId },
+          ...(input.customerEmail ? { customer_email: input.customerEmail } : {}),
+          line_items: input.items.map((item) => ({
+            quantity: 1,
+            price_data: {
+              currency: 'aed',
+              unit_amount: toFils(item.amountAed),
+              product_data: {
+                name: item.name.slice(0, 250),
+                ...(item.imageUrl?.startsWith('https://') ? { images: [item.imageUrl] } : {}),
+              },
+            },
+          })),
+          payment_intent_data: {
+            metadata: { orderId: input.orderId },
+            transfer_group: input.orderId,
+          },
+          expires_at: Math.floor(input.expiresAt.getTime() / 1000),
+          success_url: input.successUrl,
+          cancel_url: input.cancelUrl,
+        },
+        { idempotencyKey: input.idempotencyKey },
+      );
+      if (!session.url) this.fail('checkout.sessions.create', new Error('no url returned'));
       return {
-        providerIntentId: id,
-        clientSecret: `${id}_secret_mock`,
+        sessionId: session.id,
+        url: session.url as string,
+        expiresAt: new Date(session.expires_at * 1000),
       };
+    } catch (err) {
+      if (err instanceof PaymentProviderException) throw err;
+      return this.fail('checkout.sessions.create', err);
     }
+  }
 
-    const intent = await this.stripe.paymentIntents.create(
-      {
-        amount: toFils(input.amountAed),
-        currency: 'aed',
-        automatic_payment_methods: { enabled: true },
-        metadata: { orderId: input.orderId },
-        transfer_group: input.orderId,
-      },
-      { idempotencyKey: input.idempotencyKey },
-    );
-
-    if (!intent.client_secret) {
-      throw new DomainException(
-        'PAYMENT_INTENT_FAILED',
-        'Stripe did not return a client secret',
-        502,
-      );
+  async retrieveCheckoutSession(sessionId: string): Promise<CheckoutSessionState> {
+    const stripe = this.client();
+    try {
+      const session = await stripe.checkout.sessions.retrieve(sessionId);
+      return toSessionState(session as unknown as Record<string, unknown>);
+    } catch (err) {
+      return this.fail('checkout.sessions.retrieve', err);
     }
+  }
 
-    return {
-      providerIntentId: intent.id,
-      clientSecret: intent.client_secret,
-    };
+  async expireCheckoutSession(sessionId: string): Promise<void> {
+    const stripe = this.client();
+    try {
+      await stripe.checkout.sessions.expire(sessionId);
+    } catch (err) {
+      // Already expired / completed is fine — the caller only wants it unusable.
+      this.logger.debug(`expire ${sessionId}: ${(err as Error).message}`);
+    }
+  }
+
+  async refundPaymentIntent(paymentIntentId: string, idempotencyKey: string): Promise<void> {
+    const stripe = this.client();
+    try {
+      await stripe.refunds.create({ payment_intent: paymentIntentId }, { idempotencyKey });
+    } catch (err) {
+      this.fail('refunds.create', err);
+    }
   }
 
   async createConnectOnboardingLink(
     input: CreateConnectOnboardingInput,
   ): Promise<CreateConnectOnboardingResult> {
-    if (this.mock || !this.stripe) {
-      const accountId =
-        input.existingAccountId ?? `acct_mock_${input.userId.slice(0, 8)}`;
-      return {
-        stripeAccountId: accountId,
-        onboardingUrl: `https://connect.stripe.com/setup/mock/${accountId}`,
-      };
-    }
+    const stripe = this.client();
+    try {
+      let accountId = input.existingAccountId;
+      if (!accountId) {
+        const account = await stripe.accounts.create({
+          type: 'express',
+          country: 'AE',
+          capabilities: { transfers: { requested: true } },
+          metadata: { userId: input.userId },
+        });
+        accountId = account.id;
+      }
 
-    let accountId = input.existingAccountId;
-    if (!accountId) {
-      const account = await this.stripe.accounts.create({
-        type: 'express',
-        country: 'AE',
-        capabilities: {
-          transfers: { requested: true },
-        },
-        metadata: { userId: input.userId },
+      const link = await stripe.accountLinks.create({
+        account: accountId,
+        refresh_url: input.refreshUrl,
+        return_url: input.returnUrl,
+        type: 'account_onboarding',
       });
-      accountId = account.id;
+      return { stripeAccountId: accountId, onboardingUrl: link.url };
+    } catch (err) {
+      return this.fail('connect onboarding', err);
     }
-
-    const link = await this.stripe.accountLinks.create({
-      account: accountId,
-      refresh_url: input.refreshUrl,
-      return_url: input.returnUrl,
-      type: 'account_onboarding',
-    });
-
-    return { stripeAccountId: accountId, onboardingUrl: link.url };
   }
 
   async createPayout(input: CreatePayoutInput): Promise<{ id: string }> {
-    if (this.mock || !this.stripe) {
-      return { id: `po_mock_${randomUUID().slice(0, 8)}` };
+    const stripe = this.client();
+    try {
+      // Transfer platform → connected account; the seller withdraws via Stripe Express.
+      const transfer = await stripe.transfers.create({
+        amount: toFils(input.amountAed),
+        currency: 'aed',
+        destination: input.stripeAccountId,
+      });
+      return { id: transfer.id };
+    } catch (err) {
+      return this.fail('transfers.create', err);
     }
-
-    // Transfer platform → connected account; seller withdraws via Stripe Express.
-    const transfer = await this.stripe.transfers.create({
-      amount: toFils(input.amountAed),
-      currency: 'aed',
-      destination: input.stripeAccountId,
-    });
-    return { id: transfer.id };
   }
 
   constructWebhookEvent(
     rawBody: Buffer | string,
     signature: string | undefined,
   ): ConstructedWebhookEvent {
-    if (this.mock || !this.stripe || !this.webhookSecret) {
-      const parsed = JSON.parse(
-        typeof rawBody === 'string' ? rawBody : rawBody.toString('utf8'),
-      ) as {
-        id?: string;
-        type?: string;
-        data?: { object?: Record<string, unknown> };
-      };
-      return {
-        id: parsed.id ?? `evt_mock_${randomUUID()}`,
-        type: parsed.type ?? 'unknown',
-        data: { object: parsed.data?.object ?? {} },
-      };
-    }
-
-    if (!signature) {
-      throw new DomainException(
-        'PAYMENT_WEBHOOK_INVALID',
-        'Missing Stripe-Signature header',
-        400,
-      );
-    }
+    const stripe = this.client();
+    // Never fall back to trusting an unsigned payload: anyone could forge "payment succeeded".
+    if (!this.webhookSecret) throw new PaymentNotConfiguredException();
+    if (!signature) throw new PaymentWebhookInvalidException('Missing Stripe-Signature header');
 
     try {
-      const event = this.stripe.webhooks.constructEvent(
-        rawBody,
-        signature,
-        this.webhookSecret,
-      );
+      const event = stripe.webhooks.constructEvent(rawBody, signature, this.webhookSecret);
       return {
         id: event.id,
         type: event.type,
-        data: {
-          object: event.data.object as unknown as Record<string, unknown>,
-        },
+        data: { object: event.data.object as unknown as Record<string, unknown> },
       };
     } catch {
-      throw new DomainException(
-        'PAYMENT_WEBHOOK_INVALID',
-        'Invalid Stripe webhook signature',
-        400,
-      );
+      throw new PaymentWebhookInvalidException('Invalid Stripe webhook signature');
     }
   }
+}
+
+/** Maps a Stripe Checkout Session object (API response or webhook payload) to our neutral shape. */
+export function toSessionState(raw: Record<string, unknown>): CheckoutSessionState {
+  const intent = raw.payment_intent;
+  const metadata = (raw.metadata ?? {}) as Record<string, string | undefined>;
+  const expires = typeof raw.expires_at === 'number' ? new Date(raw.expires_at * 1000) : null;
+  return {
+    id: String(raw.id ?? ''),
+    status: (raw.status as CheckoutSessionState['status']) ?? 'open',
+    paymentStatus: (raw.payment_status as CheckoutSessionState['paymentStatus']) ?? 'unpaid',
+    url: typeof raw.url === 'string' ? raw.url : null,
+    expiresAt: expires,
+    paymentIntentId:
+      typeof intent === 'string' ? intent : ((intent as { id?: string } | null)?.id ?? null),
+    amountTotalFils: typeof raw.amount_total === 'number' ? raw.amount_total : null,
+    currency: typeof raw.currency === 'string' ? raw.currency.toLowerCase() : null,
+    orderId:
+      (typeof raw.client_reference_id === 'string' ? raw.client_reference_id : null) ??
+      metadata.orderId ??
+      null,
+  };
 }

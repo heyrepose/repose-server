@@ -98,6 +98,99 @@ describe('TokensService', () => {
     );
   });
 
+  it('revoke ignores a token whose secret does not match (cannot log others out by guessing ids)', async () => {
+    const { refreshToken } = await service.issueTokenPair(payload);
+    const [userId, tokenId] = refreshToken.split('.');
+    await service.revoke(`${userId}.${tokenId}.${'0'.repeat(64)}`);
+    // still valid
+    await expect(service.rotate(refreshToken, buildPayload)).resolves.toBeDefined();
+  });
+
+  describe('sessions', () => {
+    it('lists live sessions with client details and marks the current one', async () => {
+      const a = await service.issueTokenPair(payload, { ip: '1.1.1.1', userAgent: 'Chrome' });
+      await service.issueTokenPair(payload, { ip: '2.2.2.2', userAgent: 'Safari' });
+
+      const sessions = await service.listSessions('user-1', a.refreshToken);
+      expect(sessions).toHaveLength(2);
+      expect(sessions.filter((s) => s.current)).toHaveLength(1);
+      expect(sessions.find((s) => s.current)?.ip).toBe('1.1.1.1');
+      expect(sessions.map((s) => s.userAgent).sort()).toEqual(['Chrome', 'Safari']);
+    });
+
+    it('keeps the original createdAt across rotation but replaces the session id', async () => {
+      const first = await service.issueTokenPair(payload, { ip: '1.1.1.1' });
+      const [before] = await service.listSessions('user-1');
+      const rotated = await service.rotate(first.refreshToken, buildPayload, { ip: '9.9.9.9' });
+
+      const after = await service.listSessions('user-1', rotated.refreshToken);
+      expect(after).toHaveLength(1);
+      expect(after[0].id).not.toBe(before.id);
+      expect(after[0].createdAt).toBe(before.createdAt);
+      expect(after[0].ip).toBe('9.9.9.9');
+    });
+
+    it('revokes a single session by id', async () => {
+      const a = await service.issueTokenPair(payload);
+      const b = await service.issueTokenPair(payload);
+      const [{ id }] = (await service.listSessions('user-1', a.refreshToken)).filter((s) => s.current);
+
+      expect(await service.revokeSession('user-1', id)).toBe(true);
+      expect(await service.revokeSession('user-1', id)).toBe(false);
+      // The other device's session is untouched.
+      await expect(service.rotate(b.refreshToken, buildPayload)).resolves.toBeDefined();
+    });
+
+    it("does not let one user revoke another user's session id", async () => {
+      const a = await service.issueTokenPair(payload);
+      const [{ id }] = await service.listSessions('user-1', a.refreshToken);
+      expect(await service.revokeSession('someone-else', id)).toBe(false);
+    });
+  });
+
+  describe('access token invalidation', () => {
+    it('marks tokens issued before the invalidation as revoked', async () => {
+      const iatBefore = Math.floor(Date.now() / 1000) - 10;
+      expect(await service.isAccessTokenRevoked('user-1', iatBefore)).toBe(false);
+
+      await service.invalidateAccessTokens('user-1');
+
+      expect(await service.isAccessTokenRevoked('user-1', iatBefore)).toBe(true);
+      // a token issued at/after the invalidation (e.g. the fresh one after a password change) stays valid
+      expect(await service.isAccessTokenRevoked('user-1', Math.floor(Date.now() / 1000))).toBe(
+        false,
+      );
+    });
+
+    it('treats a token with no iat as revoked once invalidated', async () => {
+      await service.invalidateAccessTokens('user-1');
+      expect(await service.isAccessTokenRevoked('user-1', undefined)).toBe(true);
+    });
+
+    it('is scoped to the user', async () => {
+      await service.invalidateAccessTokens('user-1');
+      expect(await service.isAccessTokenRevoked('user-2', 1)).toBe(false);
+    });
+
+    it('endAllSessions kills refresh tokens and outstanding access tokens', async () => {
+      const { refreshToken } = await service.issueTokenPair(payload);
+      await service.endAllSessions('user-1');
+
+      expect(await service.listSessions('user-1')).toHaveLength(0);
+      await expect(service.rotate(refreshToken, buildPayload)).rejects.toBeInstanceOf(
+        RefreshInvalidException,
+      );
+      expect(await service.isAccessTokenRevoked('user-1', 1)).toBe(true);
+    });
+
+    it('ignores caller-supplied iat/exp when signing', async () => {
+      const token = await service.issueAccessToken({ ...payload, iat: 1, exp: 2 });
+      const decoded = new JwtService({}).decode(token) as { iat: number; exp: number };
+      expect(decoded.iat).toBeGreaterThan(1_000_000);
+      expect(decoded.exp).toBeGreaterThan(decoded.iat);
+    });
+  });
+
   it('revoke removes only the presented session', async () => {
     const a = await service.issueTokenPair(payload);
     const b = await service.issueTokenPair(payload);

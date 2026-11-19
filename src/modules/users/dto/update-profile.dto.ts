@@ -4,6 +4,7 @@ import {
   IsOptional,
   IsString,
   IsUrl,
+  Length,
   MaxLength,
   MinLength,
 } from 'class-validator';
@@ -29,9 +30,10 @@ export class UpdateProfileDto {
   @MaxLength(300)
   bio?: string;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ description: 'https URL only' })
   @IsOptional()
-  @IsUrl()
+  @IsUrl({ protocols: ['https'], require_protocol: true })
+  @MaxLength(500)
   avatarUrl?: string;
 
   @ApiPropertyOptional()
@@ -48,4 +50,21 @@ export class UpdateProfileDto {
   @IsOptional()
   @IsBoolean()
   notifyMarketing?: boolean;
+}
+
+export class DeleteAccountDto {
+  @ApiPropertyOptional({ description: 'Required when the account has a password' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  password?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Login OTP (POST /auth/otp/request, purpose LOGIN) for accounts without a password',
+  })
+  @IsOptional()
+  @IsString()
+  @Length(6, 6)
+  code?: string;
 }

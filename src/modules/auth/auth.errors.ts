@@ -48,6 +48,99 @@ export class AccountSuspendedException extends DomainException {
   }
 }
 
+export class PhoneNotVerifiedException extends DomainException {
+  constructor(maskedPhone: string) {
+    super('AUTH_PHONE_NOT_VERIFIED', 'Verify your phone number to continue', 403, {
+      phone: maskedPhone,
+    });
+  }
+}
+
+export class LoginLockedException extends DomainException {
+  constructor(retryAfterSeconds: number) {
+    super(
+      'AUTH_LOGIN_LOCKED',
+      'Too many failed attempts. Try again later or reset your password',
+      429,
+      { retryAfterSeconds },
+    );
+  }
+}
+
+export class ResetInvalidException extends DomainException {
+  constructor() {
+    super('AUTH_RESET_INVALID', 'Reset code or link is invalid or has expired', 400);
+  }
+}
+
+export class EmailTokenInvalidException extends DomainException {
+  constructor() {
+    super('AUTH_EMAIL_TOKEN_INVALID', 'Link is invalid or has expired', 400);
+  }
+}
+
+export class PasswordNotSetException extends DomainException {
+  constructor() {
+    super(
+      'AUTH_PASSWORD_NOT_SET',
+      'This account has no password yet. Use "Forgot password" to set one',
+      409,
+    );
+  }
+}
+
+export class PasswordIncorrectException extends DomainException {
+  constructor() {
+    super('AUTH_PASSWORD_INCORRECT', 'Current password is incorrect', 403);
+  }
+}
+
+export class SessionNotFoundException extends DomainException {
+  constructor() {
+    super('AUTH_SESSION_NOT_FOUND', 'Session not found', 404);
+  }
+}
+
+export class OriginNotAllowedException extends DomainException {
+  constructor() {
+    super('AUTH_ORIGIN_NOT_ALLOWED', 'Origin not allowed', 403);
+  }
+}
+
+export class EmailRequiredException extends DomainException {
+  constructor() {
+    super('AUTH_EMAIL_REQUIRED', 'Add an email address first', 400);
+  }
+}
+
+export class GoogleNotConfiguredException extends DomainException {
+  constructor() {
+    super('AUTH_GOOGLE_NOT_CONFIGURED', 'Google sign-in is not available right now', 503);
+  }
+}
+
+export class GoogleTokenInvalidException extends DomainException {
+  constructor() {
+    super('AUTH_GOOGLE_INVALID', 'Google sign-in failed. Please try again', 401);
+  }
+}
+
+export class GoogleEmailUnverifiedException extends DomainException {
+  constructor() {
+    super('AUTH_GOOGLE_EMAIL_UNVERIFIED', 'Your Google email address is not verified', 401);
+  }
+}
+
+export class GoogleConflictException extends DomainException {
+  constructor() {
+    super(
+      'AUTH_GOOGLE_CONFLICT',
+      'This email is already linked to a different Google account',
+      409,
+    );
+  }
+}
+
 export class RefreshInvalidException extends DomainException {
   constructor() {
     super('AUTH_REFRESH_INVALID', 'Refresh token invalid, expired, or reused', 401);

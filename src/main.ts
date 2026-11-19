@@ -21,6 +21,15 @@ async function bootstrap(): Promise<void> {
   const config = app.get(ConfigService<AppConfig, true>);
 
   app.setGlobalPrefix('api/v1');
+  // Behind Railway/Cloudflare the socket peer is the proxy; without this every client
+  // shares one IP for rate limiting and `req.secure` is always false.
+  const trustProxyHops = config.get('TRUST_PROXY_HOPS', { infer: true });
+  if (trustProxyHops > 0) {
+    (app.getHttpAdapter().getInstance() as { set: (k: string, v: unknown) => void }).set(
+      'trust proxy',
+      trustProxyHops,
+    );
+  }
   app.use(helmet());
   app.use(cookieParser());
   app.enableCors({

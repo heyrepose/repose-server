@@ -13,6 +13,10 @@ import { OtpService } from './otp/otp.service';
 import { JwtStrategy } from './strategies/jwt.strategy';
 import { ConsoleOtpDelivery } from './otp/console-otp-delivery';
 import { OTP_DELIVERY, OtpDeliveryProvider } from './otp/otp-delivery.interface';
+import { ConsoleEmailDelivery } from './email/console-email-delivery';
+import { EMAIL_DELIVERY } from './email/email-delivery.interface';
+import { EmailTokensService } from './email/email-tokens.service';
+import { GoogleAuthService } from './google/google-auth.service';
 
 @Module({
   imports: [PassportModule, JwtModule.register({})],
@@ -21,8 +25,13 @@ import { OTP_DELIVERY, OtpDeliveryProvider } from './otp/otp-delivery.interface'
     AuthService,
     TokensService,
     OtpService,
+    EmailTokensService,
+    GoogleAuthService,
     JwtStrategy,
     ConsoleOtpDelivery,
+    ConsoleEmailDelivery,
+    // MVP: console mock. Swap for a real provider (SES / Resend / SendGrid) here.
+    { provide: EMAIL_DELIVERY, useExisting: ConsoleEmailDelivery },
     {
       provide: OTP_DELIVERY,
       inject: [ConfigService, ConsoleOtpDelivery],
@@ -43,6 +52,6 @@ import { OTP_DELIVERY, OtpDeliveryProvider } from './otp/otp-delivery.interface'
     { provide: APP_GUARD, useClass: JwtAuthGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
   ],
-  exports: [AuthService, TokensService],
+  exports: [AuthService, TokensService, OtpService],
 })
 export class AuthModule {}

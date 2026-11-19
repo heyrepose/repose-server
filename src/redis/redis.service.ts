@@ -56,6 +56,11 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /** Atomically reads and deletes a key (one-time tokens). */
+  async getdel(key: string): Promise<string | null> {
+    return this.client.getdel(key);
+  }
+
   async del(...keys: string[]): Promise<void> {
     if (keys.length) await this.client.del(...keys);
   }

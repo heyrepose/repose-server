@@ -1,5 +1,6 @@
 import { Module } from "@nestjs/common";
 import { ConfigModule } from "@nestjs/config";
+import { APP_GUARD } from "@nestjs/core";
 import { EventEmitterModule } from "@nestjs/event-emitter";
 import { ScheduleModule } from "@nestjs/schedule";
 import { ThrottlerModule } from "@nestjs/throttler";
@@ -24,8 +25,13 @@ import { WalletModule } from "./modules/wallet/wallet.module";
 import { AdminModule } from "./modules/admin/admin.module";
 import { CartModule } from "./modules/cart/cart.module";
 import { SellerModule } from "./modules/seller/seller.module";
+import { HttpThrottlerGuard } from "./common/guards/http-throttler.guard";
 
 @Module({
+  providers: [
+    // Without this guard the ThrottlerModule limits and every @Throttle() are inert.
+    { provide: APP_GUARD, useClass: HttpThrottlerGuard },
+  ],
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,

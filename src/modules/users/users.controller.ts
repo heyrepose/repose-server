@@ -8,14 +8,19 @@ import {
   Patch,
   Post,
   Query,
+  Req,
+  Res,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
+import type { Request, Response } from 'express';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Public } from '../../common/decorators/public.decorator';
+import { REFRESH_COOKIE, clearCookieOptions } from '../auth/refresh-cookie.util';
 import { ListSellerListingsDto } from '../listings/dto/listings.dto';
 import { ListingsService } from '../listings/listings.service';
 import { FcmTokenDto } from './dto/fcm-token.dto';
-import { UpdateProfileDto } from './dto/update-profile.dto';
+import { DeleteAccountDto, UpdateProfileDto } from './dto/update-profile.dto';
 import { UsersService } from './users.service';
 
 @ApiTags('users')
@@ -45,6 +50,27 @@ export class UsersController {
   @Patch('me')
   updateMe(@CurrentUser('id') userId: string, @Body() dto: UpdateProfileDto) {
     return this.users.updateMe(userId, dto);
+  }
+
+  @ApiBearerAuth()
+  @Throttle({ default: { limit: 3, ttl: 3_600_000 } })
+  @Get('me/export')
+  exportMe(@CurrentUser('id') userId: string) {
+    return this.users.exportData(userId);
+  }
+
+  @ApiBearerAuth()
+  @Throttle({ default: { limit: 5, ttl: 3_600_000 } })
+  @Delete('me')
+  @HttpCode(204)
+  async deleteMe(
+    @CurrentUser('id') userId: string,
+    @Body() dto: DeleteAccountDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<void> {
+    await this.users.deleteAccount(userId, dto);
+    res.clearCookie(REFRESH_COOKIE, clearCookieOptions(req, process.env.NODE_ENV === 'production'));
   }
 
   @ApiBearerAuth()

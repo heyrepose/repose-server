@@ -20,6 +20,8 @@ model User {
   email            String?    @unique
   phone            String?    @unique
   passwordHash     String?
+  // Google account id (the ID token's stable `sub`). Accounts are keyed on this, never on email.
+  googleId         String?    @unique
   fullName         String
   username         String?    @unique
   avatarUrl        String?
@@ -37,6 +39,8 @@ model User {
   notifyMessages     Boolean  @default(true)
   notifyMarketing    Boolean  @default(true)
   lastActiveAt     DateTime?
+  // Set when the user deletes their account (PII is scrubbed, row kept for order/ledger integrity).
+  deletedAt        DateTime?
   createdAt        DateTime   @default(now())
   updatedAt        DateTime   @updatedAt
 
@@ -87,6 +91,7 @@ enum OtpPurpose {
   SIGNUP
   LOGIN
   RESET_PASSWORD
+  CHANGE_PHONE
 }
 
 model Address {
@@ -311,7 +316,10 @@ model Payment {
   orderId          String        @unique
   order            Order         @relation(fields: [orderId], references: [id])
   provider         String        @default("stripe")
-  providerIntentId String
+  // Stripe Checkout Session (cs_...) — created with the order; the latest attempt wins.
+  providerSessionId String?      @unique
+  // PaymentIntent (pi_...) — only known once the buyer completes Checkout.
+  providerIntentId String?
   amountAed        Decimal       @db.Decimal(10, 2)
   status           PaymentStatus @default(REQUIRES_ACTION)
   capturedAt       DateTime?

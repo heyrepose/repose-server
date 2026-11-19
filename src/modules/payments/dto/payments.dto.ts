@@ -1,12 +1,8 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { IsIn, IsUUID } from 'class-validator';
+import { IsUUID } from 'class-validator';
 
-export class DevConfirmPaymentDto {
-  @ApiProperty({ format: 'uuid' })
+export class CreateCheckoutDto {
+  @ApiProperty({ format: 'uuid', description: 'A PENDING_PAYMENT order owned by the caller' })
   @IsUUID('4')
   orderId!: string;
-
-  @ApiProperty({ enum: ['SUCCESS', 'DECLINED'] })
-  @IsIn(['SUCCESS', 'DECLINED'])
-  outcome!: 'SUCCESS' | 'DECLINED';
 }

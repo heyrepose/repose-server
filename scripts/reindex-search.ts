@@ -95,15 +95,33 @@ async function main() {
 
   console.log(`Indexed ${docs.length} ACTIVE listings`);
 
-  const search = await fetch(
-    "http://localhost:4000/api/v1/search?limit=5",
-  ).then((r) => r.json());
-  console.log(
-    "search resultCount:",
-    search?.meta?.resultCount,
-    "titles:",
-    (search?.data ?? []).map((d: { title: string }) => d.title),
-  );
+  // Optional local smoke test — skip on Railway (no fixed localhost:4000).
+  const smokeBase =
+    process.env.REINDEX_SMOKE_URL?.trim() ||
+    (process.env.RAILWAY_ENVIRONMENT
+      ? ""
+      : `http://127.0.0.1:${process.env.PORT ?? "4000"}`);
+  if (smokeBase) {
+    try {
+      const search = await fetch(`${smokeBase}/api/v1/search?limit=5`).then(
+        (r) => r.json(),
+      );
+      console.log(
+        "search resultCount:",
+        search?.meta?.resultCount,
+        "titles:",
+        (search?.data ?? []).map((d: { title: string }) => d.title),
+      );
+    } catch (err) {
+      console.warn(
+        `Smoke search skipped/failed (${(err as Error).message}) — index write still OK`,
+      );
+    }
+  } else {
+    console.log(
+      "Smoke search skipped (Railway). Verify with GET /api/v1/search?limit=5 on your public API URL.",
+    );
+  }
 }
 
 main()

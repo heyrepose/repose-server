@@ -8,6 +8,7 @@ import {
 } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import { PrismaService } from '../../prisma/prisma.service';
+import { TokensService } from '../auth/tokens.service';
 import { ListingEvents } from '../search/search.constants';
 import {
   AdminCategoryNotFoundException,
@@ -64,6 +65,7 @@ export class AdminService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly events: EventEmitter2,
+    private readonly tokens: TokensService,
   ) {}
 
   async listReports(query: AdminReportsQueryDto) {
@@ -229,6 +231,11 @@ export class AdminService {
       where: { id: userId },
       data: { status: dto.status },
     });
+
+    // Suspended/banned users lose access now, not when their access token expires.
+    if (dto.status !== 'ACTIVE') {
+      await this.tokens.endAllSessions(userId);
+    }
 
     this.logger.log(
       `User ${userId} status → ${dto.status} by ${actorId}` +
