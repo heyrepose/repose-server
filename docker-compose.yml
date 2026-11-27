@@ -1,9 +1,26 @@
-version: "3.9"
+# =============================================================
+# repose-server — self-contained dev compose
+# =============================================================
+# From repose-server/:
+#   docker compose up
+# =============================================================
+
+name: repose-server
+
+networks:
+  server_net:
+    driver: bridge
+
+volumes:
+  pgdata:
+  meilidata:
 
 services:
+
   postgres:
     image: postgres:16
     container_name: repose_postgres
+    restart: unless-stopped
     environment:
       POSTGRES_USER: repose
       POSTGRES_PASSWORD: repose
@@ -17,10 +34,13 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    networks:
+      - server_net
 
   redis:
     image: redis:7-alpine
     container_name: repose_redis
+    restart: unless-stopped
     ports:
       - "6379:6379"
     healthcheck:
@@ -28,10 +48,13 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    networks:
+      - server_net
 
   meilisearch:
     image: getmeili/meilisearch:v1.9
     container_name: repose_meilisearch
+    restart: unless-stopped
     environment:
       MEILI_MASTER_KEY: dev-master-key
       MEILI_ENV: development
@@ -39,7 +62,38 @@ services:
       - "7700:7700"
     volumes:
       - meilidata:/meili_data
+    networks:
+      - server_net
 
-volumes:
-  pgdata:
-  meilidata:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: dev
+    container_name: repose_api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      meilisearch:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://repose:repose@postgres:5432/repose_dev
+      REDIS_URL: redis://redis:6379
+      MEILISEARCH_HOST: http://meilisearch:7700
+      MEILISEARCH_API_KEY: dev-master-key
+      PORT: 4000
+    ports:
+      - "4000:4000"
+    volumes:
+      - ./src:/app/src
+      - ./prisma:/app/prisma
+      - ./nest-cli.json:/app/nest-cli.json
+      - ./tsconfig.json:/app/tsconfig.json
+      - ./tsconfig.build.json:/app/tsconfig.build.json
+    networks:
+      - server_net

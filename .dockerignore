@@ -1,0 +1,15 @@
+node_modules
+dist
+build
+.next
+coverage
+.turbo
+*.log
+.env
+.env.*
+*.env
+*.env.*
+uploads
+tmp
+prisma/*.db
+prisma/*.db-journal
