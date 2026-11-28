@@ -1,9 +1,14 @@
-# =============================================================
+# =============================================================================
 # repose-server — self-contained dev compose
-# =============================================================
-# From repose-server/:
+# =============================================================================
+# Starts Postgres + Redis + Meilisearch + the NestJS API together.
+# Run from repose-server/:
 #   docker compose up
-# =============================================================
+#
+# First-time DB setup:
+#   docker compose exec api pnpm prisma:migrate
+#   docker compose exec api pnpm prisma:seed
+# =============================================================================
 
 name: repose-server
 
@@ -14,17 +19,19 @@ networks:
 volumes:
   pgdata:
   meilidata:
+  api_nm:          # keeps node_modules inside container
 
 services:
 
+  # ── Postgres 16 ────────────────────────────────────────────────────────────
   postgres:
-    image: postgres:16
+    image: postgres:16-alpine
     container_name: repose_postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: repose
+      POSTGRES_USER:     repose
       POSTGRES_PASSWORD: repose
-      POSTGRES_DB: repose_dev
+      POSTGRES_DB:       repose_dev
     ports:
       - "5432:5432"
     volumes:
@@ -34,9 +41,11 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 10s
     networks:
       - server_net
 
+  # ── Redis 7 ────────────────────────────────────────────────────────────────
   redis:
     image: redis:7-alpine
     container_name: repose_redis
@@ -48,9 +57,11 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 5s
     networks:
       - server_net
 
+  # ── Meilisearch v1.9 ───────────────────────────────────────────────────────
   meilisearch:
     image: getmeili/meilisearch:v1.9
     container_name: repose_meilisearch
@@ -62,9 +73,16 @@ services:
       - "7700:7700"
     volumes:
       - meilidata:/meili_data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7700/health | grep -q '\"status\":\"available\"'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     networks:
       - server_net
 
+  # ── NestJS API ─────────────────────────────────────────────────────────────
   api:
     build:
       context: .
@@ -78,22 +96,25 @@ services:
       redis:
         condition: service_healthy
       meilisearch:
-        condition: service_started
+        condition: service_healthy
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
-      DATABASE_URL: postgresql://repose:repose@postgres:5432/repose_dev
-      REDIS_URL: redis://redis:6379
-      MEILISEARCH_HOST: http://meilisearch:7700
+      NODE_ENV:            development
+      PORT:                "4000"
+      DATABASE_URL:        postgresql://repose:repose@postgres:5432/repose_dev
+      REDIS_URL:           redis://redis:6379
+      MEILISEARCH_HOST:    http://meilisearch:7700
       MEILISEARCH_API_KEY: dev-master-key
-      PORT: 4000
     ports:
       - "4000:4000"
     volumes:
       - ./src:/app/src
       - ./prisma:/app/prisma
-      - ./nest-cli.json:/app/nest-cli.json
-      - ./tsconfig.json:/app/tsconfig.json
-      - ./tsconfig.build.json:/app/tsconfig.build.json
+      - ./nest-cli.json:/app/nest-cli.json:ro
+      - ./tsconfig.json:/app/tsconfig.json:ro
+      - ./tsconfig.build.json:/app/tsconfig.build.json:ro
+      - api_nm:/app/node_modules
     networks:
       - server_net

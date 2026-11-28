@@ -1,15 +1,48 @@
+# ── Version control ───────────────────────────────────────────
+.git
+.gitignore
+
+# ── Dependencies (installed inside the container) ─────────────
 node_modules
+
+# ── Build output ──────────────────────────────────────────────
 dist
 build
-.next
 coverage
 .turbo
-*.log
+
+# ── Environment & secrets (never bake into image) ─────────────
 .env
 .env.*
 *.env
 *.env.*
-uploads
-tmp
+env.production.txt
+
+# ── Logs & OS cruft ───────────────────────────────────────────
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+
+# ── IDE ───────────────────────────────────────────────────────
+.idea
+.vscode
+*.swp
+*.swo
+
+# ── TypeScript ────────────────────────────────────────────────
+*.tsbuildinfo
+
+# ── Prisma local DB files ─────────────────────────────────────
 prisma/*.db
 prisma/*.db-journal
+
+# ── Dev helpers ───────────────────────────────────────────────
+tmp
+uploads
+scripts
+
+# ── Docs & CI (not needed in image) ──────────────────────────
+*.md
+.github
