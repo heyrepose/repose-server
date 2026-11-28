@@ -74,7 +74,7 @@ services:
     volumes:
       - meilidata:/meili_data
     healthcheck:
-      test: ["CMD-SHELL", "curl -fs http://localhost:7700/health"]
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:7700/health"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -96,7 +96,7 @@ services:
       redis:
         condition: service_healthy
       meilisearch:
-        condition: service_started
+        condition: service_healthy
     env_file:
       - path: .env
         required: false
