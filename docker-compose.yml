@@ -96,7 +96,7 @@ services:
       redis:
         condition: service_healthy
       meilisearch:
-        condition: service_healthy
+        condition: service_started
     env_file:
       - path: .env
         required: false
