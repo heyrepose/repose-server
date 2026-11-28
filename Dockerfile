@@ -18,8 +18,8 @@ ARG NODE_VERSION=20-alpine
 # ── Base: Node + pnpm ─────────────────────────────────────────────────────────
 FROM node:${NODE_VERSION} AS base
 
-# Install dumb-init for proper signal handling (PID-1 reaps zombies, SIGTERM works)
-RUN apk add --no-cache dumb-init
+# Install dumb-init for proper signal handling and openssl for Prisma engine detection
+RUN apk add --no-cache dumb-init openssl
 
 # Enable corepack and pin pnpm version
 RUN corepack enable && corepack prepare pnpm@9.12.0 --activate
@@ -65,7 +65,7 @@ RUN pnpm prisma generate && pnpm build
 # ── Prod: lean runtime — no devDeps, no build toolchain ──────────────────────
 FROM node:${NODE_VERSION} AS prod
 
-RUN apk add --no-cache dumb-init
+RUN apk add --no-cache dumb-init openssl
 RUN corepack enable && corepack prepare pnpm@9.12.0 --activate
 
 WORKDIR /app
