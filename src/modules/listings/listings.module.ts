@@ -11,6 +11,6 @@ import { IMAGE_STORAGE } from './storage/image-storage.interface';
     CloudinaryStorageProvider,
     { provide: IMAGE_STORAGE, useExisting: CloudinaryStorageProvider },
   ],
-  exports: [ListingsService],
+  exports: [ListingsService, IMAGE_STORAGE],
 })
 export class ListingsModule {}

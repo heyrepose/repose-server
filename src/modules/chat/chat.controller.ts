@@ -9,6 +9,7 @@ import {
   Post,
   Query,
   forwardRef,
+  Patch,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -81,5 +82,22 @@ export class ChatController {
     }
 
     return message;
+  }
+
+  @Patch(':id/read')
+  @HttpCode(204)
+  async markRead(
+    @CurrentUser('id') userId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<void> {
+    const { upToMessageId } = await this.chat.markConversationRead(userId, id);
+    if (!upToMessageId) return;
+    this.gateway.server
+      ?.to(`conversation:${id}`)
+      .emit('message:read_ack', {
+        conversationId: id,
+        readerId: userId,
+        upToMessageId,
+      });
   }
 }

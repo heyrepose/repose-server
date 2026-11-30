@@ -361,7 +361,8 @@ export class ListingsService {
     const limit = Math.min(opts.limit ?? 20, 50);
     const offset = decodeOffset(opts.cursor);
     const rows = await this.prisma.savedListing.findMany({
-      where: { userId },
+      // Removed and unpublished pieces drop off the list; sold ones stay, marked as sold.
+      where: { userId, listing: { status: { in: ['ACTIVE', 'SOLD'] } } },
       orderBy: { createdAt: 'desc' },
       skip: offset,
       take: limit + 1,

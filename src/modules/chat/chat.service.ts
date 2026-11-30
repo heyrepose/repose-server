@@ -318,6 +318,26 @@ export class ChatService {
     });
   }
 
+  /** Marks everything the other person sent in this conversation as read. */
+  async markConversationRead(
+    readerId: string,
+    conversationId: string,
+  ): Promise<{ upToMessageId: string | null }> {
+    await this.requireParticipant(readerId, conversationId);
+    const unread = { conversationId, senderId: { not: readerId }, readAt: null };
+    const latest = await this.prisma.message.findFirst({
+      where: unread,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: { id: true },
+    });
+    if (!latest) return { upToMessageId: null };
+    await this.prisma.message.updateMany({
+      where: unread,
+      data: { readAt: new Date() },
+    });
+    return { upToMessageId: latest.id };
+  }
+
   async requireParticipant(userId: string, conversationId: string) {
     const conversation = await this.prisma.conversation.findUnique({
       where: { id: conversationId },

@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   HttpCode,
+  Inject,
   Param,
   Patch,
   Post,
@@ -13,12 +14,17 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
+import { randomUUID } from 'crypto';
 import type { Request, Response } from 'express';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Public } from '../../common/decorators/public.decorator';
 import { REFRESH_COOKIE, clearCookieOptions } from '../auth/refresh-cookie.util';
 import { ListSellerListingsDto } from '../listings/dto/listings.dto';
 import { ListingsService } from '../listings/listings.service';
+import {
+  IMAGE_STORAGE,
+  ImageStorageProvider,
+} from '../listings/storage/image-storage.interface';
 import { FcmTokenDto } from './dto/fcm-token.dto';
 import { DeleteAccountDto, UpdateProfileDto } from './dto/update-profile.dto';
 import { UsersService } from './users.service';
@@ -29,6 +35,7 @@ export class UsersController {
   constructor(
     private readonly users: UsersService,
     private readonly listings: ListingsService,
+    @Inject(IMAGE_STORAGE) private readonly images: ImageStorageProvider,
   ) {}
 
   @ApiBearerAuth()
@@ -50,6 +57,24 @@ export class UsersController {
   @Patch('me')
   updateMe(@CurrentUser('id') userId: string, @Body() dto: UpdateProfileDto) {
     return this.users.updateMe(userId, dto);
+  }
+
+  @ApiBearerAuth()
+  @Throttle({ default: { limit: 20, ttl: 3_600_000 } })
+  @Post('me/avatar/upload-url')
+  createAvatarUploadUrl(@CurrentUser('id') userId: string) {
+    const signed = this.images.createSignedUpload(
+      `avatars/${userId}`,
+      randomUUID(),
+    );
+    return {
+      uploadUrl: signed.uploadUrl,
+      signature: signed.signature,
+      timestamp: signed.timestamp,
+      apiKey: signed.apiKey,
+      folder: signed.folder,
+      publicId: signed.publicId,
+    };
   }
 
   @ApiBearerAuth()
