@@ -161,6 +161,8 @@ type ProductDef = {
   soldDaysAgo?: number | null;
   flagReason?: string;
   main: string;
+  /** Cloudinary transformation applied to the main photo. */
+  mainCrop?: string;
   second?: string;
   detail?: string;
 };
@@ -334,6 +336,7 @@ const PRODUCTS: ProductDef[] = [
     status: 'ACTIVE',
     publishedDaysAgo: 7,
     main: 'main_product_photo_4_5_ratio_of_a_premium_cotton_polo_shirt_marketplace_listing',
+    mainCrop: 'c_crop,g_north,w_832,h_1040',
     second:
       'second_angle_photo_of_the_navy_polo_shirt_image_3_close_up_of_the_fabric',
     detail:
@@ -539,14 +542,6 @@ const PRODUCTS: ProductDef[] = [
     detail:
       'close_up_photo_of_the_intricate_gold_tone_clasp_and_the_fabric_texture_of_the',
   },
-];
-
-const CONDITION_EXTRAS: ListingCondition[] = [
-  'NEW_WITH_TAGS',
-  'NEW_WITHOUT_TAGS',
-  'VERY_GOOD',
-  'GOOD',
-  'SATISFACTORY',
 ];
 
 // ───────────────────────── Categories ─────────────────────────
@@ -884,7 +879,10 @@ async function seedListings(
     p: ProductDef,
   ): Promise<string[]> {
     const urls: string[] = [];
-    urls.push(await uploadAsset(p.main, `${p.key}-01`, 'listings'));
+    const main = await uploadAsset(p.main, `${p.key}-01`, 'listings');
+    urls.push(
+      p.mainCrop ? main.replace('/upload/', `/upload/${p.mainCrop}/`) : main,
+    );
     if (p.second) {
       urls.push(await uploadAsset(p.second, `${p.key}-02`, 'listings'));
     }
@@ -929,41 +927,11 @@ async function seedListings(
     });
   }
 
-  // One ACTIVE listing per condition — reuses dress shoot for demo badges
-  const dressImages = [
-    await uploadAsset(
-      'main_product_photo_4_5_ratio_of_a_beautiful_floral_midi_summer_dress_laid_flat',
-      'cond-dress-01',
-      'listings',
-    ),
-    await uploadAsset(
-      'second_angle_photo_of_the_floral_dress_image_13_close_up_of_the_fabric_print',
-      'cond-dress-02',
-      'listings',
-    ),
-  ];
-
-  const byCondition = [];
-  for (let i = 0; i < CONDITION_EXTRAS.length; i++) {
-    byCondition.push(
-      await createListing({
-        sellerId: sellers.amara.id,
-        categoryId: cats.women.id,
-        title: `Condition demo — ${CONDITION_EXTRAS[i].replace(/_/g, ' ').toLowerCase()}`,
-        brand: ['Burberry', 'Zara', 'COS', 'Mango', 'H&M'][i],
-        size: ['S', 'M', 'L', 'M', 'S'][i],
-        condition: CONDITION_EXTRAS[i],
-        priceAed: 89 + i * 30,
-        status: 'ACTIVE',
-        imageUrls: dressImages,
-        publishedAt: daysAgo(10 - i),
-      }),
-    );
-  }
-
   return {
     byKey,
-    byCondition,
+    cancelled: byKey['women-dress'],
+    saved: byKey['shoes-heels'],
+    enquired: byKey['men-trousers'],
     menActive: byKey['men-overshirt'],
     shoesActive: byKey['shoes-loafers'],
     bagsActive: byKey['bags-tote'],
@@ -1167,7 +1135,7 @@ async function seedOrders(
   await createOrder({
     buyerId: users.sara.id,
     addressId: addresses.saraHome.id,
-    listing: listings.byCondition[0],
+    listing: listings.cancelled,
     status: 'CANCELLED',
     paymentStatus: 'FAILED',
     history: ['PENDING_PAYMENT', 'CANCELLED'],
@@ -1175,7 +1143,7 @@ async function seedOrders(
   });
   // restore listing as ACTIVE (cancel before paid)
   await prisma.listing.update({
-    where: { id: listings.byCondition[0].id },
+    where: { id: listings.cancelled.id },
     data: { status: 'ACTIVE', soldAt: null },
   });
 
@@ -1276,7 +1244,7 @@ async function seedEngagement(
   await prisma.savedListing.createMany({
     data: [
       { userId: users.khalid.id, listingId: listings.featured.id },
-      { userId: users.khalid.id, listingId: listings.byCondition[2].id },
+      { userId: users.khalid.id, listingId: listings.saved.id },
       { userId: users.sara.id, listingId: listings.featured.id },
     ],
   });
@@ -1307,7 +1275,7 @@ async function seedEngagement(
 
   await prisma.conversation.create({
     data: {
-      listingId: listings.byCondition[1].id,
+      listingId: listings.enquired.id,
       buyerId: users.sara.id,
       sellerId: users.amara.id,
       lastMessageAt: daysAgo(2),
