@@ -130,6 +130,9 @@ export class ChatService {
           select: {
             id: true,
             title: true,
+            priceAed: true,
+            status: true,
+            sellerId: true,
             images: {
               orderBy: { sortOrder: 'asc' },
               take: 1,
@@ -183,6 +186,9 @@ export class ChatService {
                 id: c.listing.id,
                 title: c.listing.title,
                 mainImageUrl: c.listing.images[0]?.url ?? null,
+                priceAed: c.listing.priceAed?.toFixed(2) ?? null,
+                status: c.listing.status,
+                sellerId: c.listing.sellerId,
               }
             : null,
           otherUser: {
@@ -193,6 +199,7 @@ export class ChatService {
           lastMessage: last
             ? {
                 body: last.body,
+                senderId: last.senderId,
                 createdAt: last.createdAt.toISOString(),
               }
             : null,

@@ -108,6 +108,7 @@ export class SearchService implements OnModuleInit {
             : String(h.priceAed ?? '0'),
         condition: h.condition,
         mainImageUrl: h.mainImageUrl,
+        brand: h.brand || null,
       }));
 
       const facets = this.mapFacets(result.facets);
@@ -344,6 +345,7 @@ export class SearchService implements OnModuleInit {
         priceAed: r.priceAed?.toString() ?? null,
         condition: r.condition,
         mainImageUrl: r.images[0]?.url ?? null,
+        brand: r.brand,
       })),
       meta: {
         nextCursor:

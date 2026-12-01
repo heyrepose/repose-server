@@ -323,6 +323,35 @@ describe('Repose API (end to end)', () => {
     });
   });
 
+  describe('chat', () => {
+    it('lists a conversation with its listing and latest message', async () => {
+      const id = await createLiveListing('E2E bag for chat');
+      const conversation = await api()
+        .post(url('/conversations'))
+        .set(as(buyerToken))
+        .send({ listingId: id })
+        .expect(201);
+      await api()
+        .post(url(`/conversations/${conversation.body.data.id}/messages`))
+        .set(as(buyerToken))
+        .send({ body: 'Is this still available?' })
+        .expect(201);
+
+      const res = await api().get(url('/conversations')).set(as(sellerToken)).expect(200);
+      const row = res.body.data.find(
+        (c: { id: string }) => c.id === conversation.body.data.id,
+      );
+      expect(row.listing).toMatchObject({
+        priceAed: '100.00',
+        status: 'ACTIVE',
+        sellerId,
+      });
+      expect(row.lastMessage.body).toBe('Is this still available?');
+      expect(row.lastMessage.senderId).not.toBe(sellerId);
+      expect(row.unreadCount).toBe(1);
+    });
+  });
+
   describe('problems and moderation', () => {
     beforeAll(async () => {
       const admin = await signUp(`+97152${run}`, 'Sample Admin');
