@@ -5,7 +5,9 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { AdminService } from './admin.service';
 import {
+  AdminListingsQueryDto,
   AdminReportsQueryDto,
+  AdminUsersQueryDto,
   ModerateListingDto,
   UpdateCategoryAdminDto,
   UpdateUserStatusDto,
@@ -21,6 +23,16 @@ export class AdminController {
   @Get('reports')
   listReports(@Query() query: AdminReportsQueryDto) {
     return this.admin.listReports(query);
+  }
+
+  @Get('users')
+  listUsers(@Query() query: AdminUsersQueryDto) {
+    return this.admin.listUsers(query);
+  }
+
+  @Get('listings')
+  listListings(@Query() query: AdminListingsQueryDto) {
+    return this.admin.listListings(query);
   }
 
   @Patch('listings/:id/moderate')

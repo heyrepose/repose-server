@@ -283,6 +283,30 @@ export class ListingsService {
     };
   }
 
+  /** Every public listing's id and change date, for the web sitemap. */
+  async listForSitemap(cursor?: string, limit = 1000) {
+    const rows = await this.prisma.listing.findMany({
+      // `gt` rather than a Prisma cursor: that row may have been sold since.
+      where: {
+        status: ListingStatus.ACTIVE,
+        ...(cursor ? { id: { gt: cursor } } : {}),
+      },
+      select: { id: true, updatedAt: true },
+      orderBy: { id: 'asc' },
+      take: limit + 1,
+    });
+    const page = rows.slice(0, limit);
+    return {
+      data: page.map((r) => ({
+        id: r.id,
+        updatedAt: r.updatedAt.toISOString(),
+      })),
+      meta: {
+        nextCursor: rows.length > limit ? page[page.length - 1].id : null,
+      },
+    };
+  }
+
   async getById(listingId: string, viewerId?: string) {
     const listing = await this.prisma.listing.findUnique({
       where: { id: listingId },

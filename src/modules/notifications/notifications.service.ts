@@ -13,6 +13,8 @@ export interface DispatchNotificationInput {
   title: string;
   body: string;
   data?: Record<string, unknown>;
+  /** Account and safety notices: delivered whatever the user's preferences. */
+  essential?: boolean;
 }
 
 @Injectable()
@@ -42,7 +44,9 @@ export class NotificationsService {
     });
     if (!user) return null;
 
-    if (input.type === "ORDER_UPDATE" || input.type === "ITEM_SOLD") {
+    if (input.essential) {
+      // Preferences don't apply.
+    } else if (input.type === "ORDER_UPDATE" || input.type === "ITEM_SOLD") {
       if (!user.notifyOrderUpdates) return null;
     } else if (input.type === "NEW_MESSAGE") {
       if (!user.notifyMessages) return null;
@@ -151,6 +155,13 @@ export class NotificationsService {
         unreadCount,
       },
     };
+  }
+
+  async markAllRead(userId: string): Promise<void> {
+    await this.prisma.notification.updateMany({
+      where: { userId, readAt: null },
+      data: { readAt: new Date() },
+    });
   }
 
   async markRead(userId: string, id: string): Promise<void> {

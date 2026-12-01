@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { UserStatus } from '@prisma/client';
+import { ListingStatus, UserStatus } from '@prisma/client';
 import { Type } from 'class-transformer';
 import {
   IsBoolean,
@@ -32,6 +32,28 @@ export class AdminReportsQueryDto {
   @Min(1)
   @Max(50)
   limit?: number;
+}
+
+export class AdminListQueryDto extends AdminReportsQueryDto {
+  @ApiPropertyOptional({ description: 'Search text' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  q?: string;
+}
+
+export class AdminUsersQueryDto extends AdminListQueryDto {
+  @ApiPropertyOptional({ enum: UserStatus })
+  @IsOptional()
+  @IsEnum(UserStatus)
+  status?: UserStatus;
+}
+
+export class AdminListingsQueryDto extends AdminListQueryDto {
+  @ApiPropertyOptional({ enum: ListingStatus })
+  @IsOptional()
+  @IsEnum(ListingStatus)
+  status?: ListingStatus;
 }
 
 export class ModerateListingDto {

@@ -220,6 +220,31 @@ export class SearchService implements OnModuleInit {
     categoryId: string | undefined,
     sort: 'newest' | 'price_asc' | 'price_desc' | undefined,
   ) {
+    // Each "any of" group is its own AND clause; sibling `OR` keys would
+    // overwrite one another.
+    const anyOf: Prisma.ListingWhereInput[] = [];
+    if (dto.brand?.length) {
+      anyOf.push({
+        OR: dto.brand.map((b) => ({
+          brand: { equals: b, mode: 'insensitive' as const },
+        })),
+      });
+    }
+    if (dto.size?.length) {
+      anyOf.push({
+        OR: dto.size.map((s) => ({
+          size: { equals: s, mode: 'insensitive' as const },
+        })),
+      });
+    }
+    const term = dto.q?.trim();
+    if (term) {
+      const match = { contains: term, mode: 'insensitive' as const };
+      anyOf.push({
+        OR: [{ title: match }, { brand: match }, { description: match }],
+      });
+    }
+
     const where: Prisma.ListingWhereInput = {
       status: 'ACTIVE',
       ...(categoryId ? { categoryId } : {}),
@@ -240,20 +265,7 @@ export class SearchService implements OnModuleInit {
             },
           }
         : {}),
-      ...(dto.brand?.length
-        ? {
-            OR: dto.brand.map((b) => ({
-              brand: { equals: b, mode: 'insensitive' as const },
-            })),
-          }
-        : {}),
-      ...(dto.size?.length
-        ? {
-            OR: dto.size.map((s) => ({
-              size: { equals: s, mode: 'insensitive' as const },
-            })),
-          }
-        : {}),
+      ...(anyOf.length ? { AND: anyOf } : {}),
       ...(dto.minPrice !== undefined || dto.maxPrice !== undefined
         ? {
             priceAed: {
@@ -264,30 +276,6 @@ export class SearchService implements OnModuleInit {
                 ? { lte: dto.maxPrice }
                 : {}),
             },
-          }
-        : {}),
-      ...(dto.q?.trim()
-        ? {
-            OR: [
-              {
-                title: {
-                  contains: dto.q.trim(),
-                  mode: 'insensitive' as const,
-                },
-              },
-              {
-                brand: {
-                  contains: dto.q.trim(),
-                  mode: 'insensitive' as const,
-                },
-              },
-              {
-                description: {
-                  contains: dto.q.trim(),
-                  mode: 'insensitive' as const,
-                },
-              },
-            ],
           }
         : {}),
     };

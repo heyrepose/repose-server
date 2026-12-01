@@ -10,6 +10,8 @@ import {
   ListingStatus,
   OrderStatus,
   Prisma,
+  UserRole,
+  UserStatus,
 } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import type { AppConfig } from '../../config/configuration';
@@ -375,7 +377,54 @@ export class OrdersService {
       { disputeReason: dto.reason },
     );
 
+    await this.notifyDispute(orderId, userId, [
+      order.buyerId,
+      ...order.items.map((i) => i.sellerId),
+    ]);
+
     return this.getById(userId, orderId);
+  }
+
+  /** Tells the other side of the order, and the admins who have to review it. */
+  private async notifyDispute(
+    orderId: string,
+    openedBy: string,
+    parties: string[],
+  ): Promise<void> {
+    try {
+      const admins = await this.prisma.user.findMany({
+        where: { role: UserRole.ADMIN, status: UserStatus.ACTIVE },
+        select: { id: true },
+      });
+      const others = new Set(parties.filter((id) => id !== openedBy));
+
+      for (const userId of others) {
+        await this.notifications.dispatch({
+          userId,
+          type: 'ORDER_UPDATE',
+          title: 'Dispute opened',
+          body: 'A problem was reported on your order. Our team will review it.',
+          data: { route: 'order', orderId },
+          essential: true,
+        });
+      }
+      for (const { id } of admins) {
+        if (id === openedBy || others.has(id)) continue;
+        await this.notifications.dispatch({
+          userId: id,
+          type: 'SYSTEM',
+          title: 'Dispute to review',
+          body: `Order ${orderId.slice(0, 8).toUpperCase()} has a new dispute.`,
+          data: { route: 'admin' },
+          essential: true,
+        });
+      }
+    } catch (err) {
+      // The dispute is already recorded; a failed alert must not report it as failed.
+      this.logger.warn(
+        `Dispute alert failed for ${orderId}: ${(err as Error).message}`,
+      );
+    }
   }
 
   /**

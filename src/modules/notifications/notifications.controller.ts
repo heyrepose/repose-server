@@ -26,6 +26,12 @@ export class NotificationsController {
     return this.notifications.list(userId, query);
   }
 
+  @Patch('read-all')
+  @HttpCode(204)
+  markAllRead(@CurrentUser('id') userId: string): Promise<void> {
+    return this.notifications.markAllRead(userId);
+  }
+
   @Patch(':id/read')
   @HttpCode(204)
   markRead(

@@ -4,19 +4,25 @@ import {
   ListingStatus,
   OrderStatus,
   Prisma,
+  UserRole,
   UserStatus,
 } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import { PrismaService } from '../../prisma/prisma.service';
 import { TokensService } from '../auth/tokens.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { ListingEvents } from '../search/search.constants';
 import {
   AdminCategoryNotFoundException,
   AdminListingNotFoundException,
+  AdminListingNotModeratableException,
   AdminUserNotFoundException,
+  AdminUserProtectedException,
 } from './admin.errors';
 import {
+  AdminListingsQueryDto,
   AdminReportsQueryDto,
+  AdminUsersQueryDto,
   ModerateListingDto,
   UpdateCategoryAdminDto,
   UpdateUserStatusDto,
@@ -66,7 +72,100 @@ export class AdminService {
     private readonly prisma: PrismaService,
     private readonly events: EventEmitter2,
     private readonly tokens: TokensService,
+    private readonly notifications: NotificationsService,
   ) {}
+
+  async listUsers(query: AdminUsersQueryDto) {
+    const limit = query.limit ?? 20;
+    const q = query.q?.trim();
+    const match = { contains: q, mode: 'insensitive' as const };
+
+    const rows = await this.prisma.user.findMany({
+      where: {
+        deletedAt: null,
+        ...(query.status ? { status: query.status } : {}),
+        ...(q
+          ? {
+              OR: [
+                { fullName: match },
+                { username: match },
+                { email: match },
+                { phone: match },
+              ],
+            }
+          : {}),
+      },
+      include: { _count: { select: { listings: true } } },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: limit + 1,
+      ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
+    });
+
+    const page = rows.slice(0, limit);
+    return {
+      data: page.map((u) => ({
+        id: u.id,
+        fullName: u.fullName,
+        username: u.username,
+        email: u.email,
+        phone: u.phone,
+        role: u.role,
+        status: u.status,
+        listingCount: u._count.listings,
+        createdAt: u.createdAt.toISOString(),
+      })),
+      meta: {
+        nextCursor: rows.length > limit ? page[page.length - 1].id : null,
+      },
+    };
+  }
+
+  async listListings(query: AdminListingsQueryDto) {
+    const limit = query.limit ?? 20;
+    const q = query.q?.trim();
+    const match = { contains: q, mode: 'insensitive' as const };
+
+    const rows = await this.prisma.listing.findMany({
+      where: {
+        ...(query.status ? { status: query.status } : {}),
+        ...(q
+          ? {
+              OR: [
+                { title: match },
+                { brand: match },
+                { seller: { username: match } },
+              ],
+            }
+          : {}),
+      },
+      include: {
+        images: { orderBy: { sortOrder: 'asc' }, take: 1 },
+        seller: { select: { id: true, username: true } },
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: limit + 1,
+      ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
+    });
+
+    const page = rows.slice(0, limit);
+    return {
+      data: page.map((l) => ({
+        id: l.id,
+        title: l.title,
+        status: l.status,
+        priceAed: l.priceAed?.toFixed(2) ?? null,
+        mainImageUrl: l.images[0]?.url ?? null,
+        seller: { id: l.seller.id, username: l.seller.username },
+        removedByAdmin:
+          l.status === ListingStatus.REMOVED &&
+          typeof asAttrs(l.attributes).moderatedAt === 'string',
+        createdAt: l.createdAt.toISOString(),
+      })),
+      meta: {
+        nextCursor: rows.length > limit ? page[page.length - 1].id : null,
+      },
+    };
+  }
 
   async listReports(query: AdminReportsQueryDto) {
     const limit = Math.min(query.limit ?? 20, 50);
@@ -130,10 +229,20 @@ export class AdminService {
     if (!listing) throw new AdminListingNotFoundException();
 
     const attrs = asAttrs(listing.attributes);
-    if (dto.note) {
-      attrs.moderationNote = dto.note;
-      attrs.moderatedAt = new Date().toISOString();
+    // Sold items and unpublished drafts are never moderated, and a listing the
+    // seller deleted themselves must not be brought back.
+    const deletedBySeller =
+      listing.status === ListingStatus.REMOVED &&
+      typeof attrs.moderatedAt !== 'string';
+    if (
+      listing.status === ListingStatus.SOLD ||
+      listing.status === ListingStatus.DRAFT ||
+      deletedBySeller
+    ) {
+      throw new AdminListingNotModeratableException();
     }
+    attrs.moderatedAt = new Date().toISOString();
+    if (dto.note) attrs.moderationNote = dto.note;
 
     const updated = await this.prisma.listing.update({
       where: { id: listingId },
@@ -160,6 +269,8 @@ export class AdminService {
     } else {
       this.events.emit(ListingEvents.Removed, { listingId });
     }
+
+    await this.notifySeller(listing, dto.status);
 
     if (dto.note) {
       this.logger.log(
@@ -191,6 +302,36 @@ export class AdminService {
       attributes: updated.attributes,
       updatedAt: updated.updatedAt.toISOString(),
     };
+  }
+
+  /** Tells the seller when their listing is taken down or put back. */
+  private async notifySeller(
+    listing: { sellerId: string; title: string | null; status: ListingStatus },
+    next: string,
+  ): Promise<void> {
+    const removed =
+      next === ListingStatus.REMOVED &&
+      listing.status !== ListingStatus.REMOVED;
+    const restored =
+      next === ListingStatus.ACTIVE &&
+      listing.status === ListingStatus.REMOVED;
+    if (!removed && !restored) return;
+
+    const name = listing.title ? `“${listing.title}”` : 'Your listing';
+    try {
+      await this.notifications.dispatch({
+        userId: listing.sellerId,
+        type: 'SYSTEM',
+        title: removed ? 'Listing removed' : 'Listing restored',
+        body: removed
+          ? `${name} was removed by our team. Contact us if you think this is a mistake.`
+          : `${name} is visible to buyers again.`,
+        data: { route: 'my-listings' },
+        essential: true,
+      });
+    } catch (err) {
+      this.logger.warn(`Moderation alert failed: ${(err as Error).message}`);
+    }
   }
 
   async updateCategory(categoryId: string, dto: UpdateCategoryAdminDto) {
@@ -225,7 +366,14 @@ export class AdminService {
     actorId: string,
   ) {
     const existing = await this.prisma.user.findUnique({ where: { id: userId } });
-    if (!existing) throw new AdminUserNotFoundException();
+    if (!existing || existing.deletedAt) throw new AdminUserNotFoundException();
+    // Stops an admin locking themselves or another admin out.
+    if (
+      dto.status !== UserStatus.ACTIVE &&
+      (existing.role === UserRole.ADMIN || userId === actorId)
+    ) {
+      throw new AdminUserProtectedException();
+    }
 
     const user = await this.prisma.user.update({
       where: { id: userId },

@@ -17,3 +17,23 @@ export class AdminUserNotFoundException extends DomainException {
     super('ADMIN_USER_NOT_FOUND', 'User not found', 404);
   }
 }
+
+export class AdminUserProtectedException extends DomainException {
+  constructor() {
+    super(
+      'ADMIN_USER_PROTECTED',
+      'Admin accounts cannot be suspended or banned here',
+      403,
+    );
+  }
+}
+
+export class AdminListingNotModeratableException extends DomainException {
+  constructor() {
+    super(
+      'ADMIN_LISTING_NOT_MODERATABLE',
+      'This listing cannot be moderated to that status',
+      409,
+    );
+  }
+}

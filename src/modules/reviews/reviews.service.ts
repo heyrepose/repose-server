@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { OrderStatus, Prisma } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import { PrismaService } from '../../prisma/prisma.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { CreateReviewDto } from './dto/reviews.dto';
 import {
   ReviewAlreadySubmittedException,
@@ -43,7 +44,10 @@ export function nextRatingStats(
 
 @Injectable()
 export class ReviewsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly notifications: NotificationsService,
+  ) {}
 
   async create(reviewerId: string, orderId: string, dto: CreateReviewDto) {
     const order = await this.prisma.order.findUnique({
@@ -106,6 +110,14 @@ export class ReviewsService {
         });
 
         return created;
+      });
+
+      await this.notifications.dispatch({
+        userId: revieweeId,
+        type: 'ORDER_UPDATE',
+        title: 'New review',
+        body: `A buyer rated you ${review.rating} out of 5.`,
+        data: { route: 'order', orderId },
       });
 
       return {

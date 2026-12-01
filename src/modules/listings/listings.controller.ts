@@ -14,6 +14,7 @@ import {
   AuthUser,
   CurrentUser,
 } from '../../common/decorators/current-user.decorator';
+import { Public } from '../../common/decorators/public.decorator';
 import { SoftAuth } from '../../common/decorators/soft-auth.decorator';
 import {
   ConfirmPhotosDto,
@@ -21,6 +22,7 @@ import {
   ListSellerListingsDto,
   PublishListingDto,
   ReportListingDto,
+  SitemapQueryDto,
   UpdateListingDto,
 } from './dto/listings.dto';
 import { ListingsService } from './listings.service';
@@ -37,6 +39,12 @@ export class ListingsController {
     @Body() dto: CreateListingDto,
   ) {
     return this.listings.createDraft(userId, dto);
+  }
+
+  @Public()
+  @Get('sitemap')
+  sitemap(@Query() query: SitemapQueryDto) {
+    return this.listings.listForSitemap(query.cursor, query.limit);
   }
 
   @ApiBearerAuth()

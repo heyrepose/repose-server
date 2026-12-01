@@ -6,11 +6,13 @@ import {
   ArrayMinSize,
   IsArray,
   IsEnum,
+  IsInt,
   IsNumber,
   IsOptional,
   IsString,
   IsUrl,
   IsUUID,
+  Max,
   MaxLength,
   Min,
   ValidateNested,
@@ -117,5 +119,20 @@ export class ListSellerListingsDto {
   @Type(() => Number)
   @IsNumber()
   @Min(1)
+  limit?: number;
+}
+
+export class SitemapQueryDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsUUID()
+  cursor?: string;
+
+  @ApiPropertyOptional({ default: 1000 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(1000)
   limit?: number;
 }

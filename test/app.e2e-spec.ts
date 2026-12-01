@@ -1,0 +1,420 @@
+/**
+ * End-to-end checks for signing up, selling, buying and moderating.
+ *
+ * Runs the real app against local Postgres and Redis, in a separate database
+ * schema (`e2e`) and Redis database (15). Stripe, Cloudinary, search and SMS
+ * are replaced with in-memory stand-ins, so nothing leaves the machine.
+ */
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import request from 'supertest';
+import { prepareE2eEnvironment } from './e2e-env';
+
+prepareE2eEnvironment();
+
+// Loaded after the environment is set: configuration is read on import.
+/* eslint-disable @typescript-eslint/no-var-requires */
+const { AppModule } = require('../src/app.module');
+const { configureApp } = require('../src/common/configure-app');
+const { HttpThrottlerGuard } = require('../src/common/guards/http-throttler.guard');
+const { PrismaService } = require('../src/prisma/prisma.service');
+const { OTP_DELIVERY } = require('../src/modules/auth/otp/otp-delivery.interface');
+const { PAYMENT_PROVIDER } = require('../src/modules/payments/payment-provider.interface');
+const { IMAGE_STORAGE } = require('../src/modules/listings/storage/image-storage.interface');
+const { SEARCH_PROVIDER } = require('../src/modules/search/search-provider.interface');
+const { SearchSyncService } = require('../src/modules/search/search-sync.service');
+const { SearchSyncWorker } = require('../src/modules/search/search-sync.worker');
+
+const codes = new Map<string, string>();
+const sessions = new Map<string, Record<string, unknown>>();
+
+const payments = {
+  async createCheckoutSession(input: {
+    orderId: string;
+    items: Array<{ amountAed: { toString(): string } }>;
+    expiresAt: Date;
+  }) {
+    const sessionId = `cs_test_${input.orderId}`;
+    const url = `https://checkout.test/${sessionId}`;
+    const total = input.items.reduce((sum, i) => sum + Number(i.amountAed.toString()), 0);
+    sessions.set(sessionId, {
+      id: sessionId,
+      status: 'open',
+      paymentStatus: 'unpaid',
+      url,
+      expiresAt: input.expiresAt,
+      paymentIntentId: `pi_${input.orderId}`,
+      amountTotalFils: Math.round(total * 100),
+      currency: 'aed',
+      orderId: input.orderId,
+    });
+    return { sessionId, url, expiresAt: input.expiresAt };
+  },
+  async retrieveCheckoutSession(id: string) {
+    return sessions.get(id);
+  },
+  async expireCheckoutSession() {},
+  async refundPaymentIntent() {},
+  async createConnectOnboardingLink(input: { userId: string }) {
+    return { stripeAccountId: `acct_${input.userId}`, onboardingUrl: 'https://connect.test' };
+  },
+  async createPayout() {
+    return { id: 'po_test' };
+  },
+  constructWebhookEvent() {
+    throw new Error('not used');
+  },
+};
+
+describe('Repose API (end to end)', () => {
+  let app: INestApplication;
+  let prisma: InstanceType<typeof PrismaService>;
+
+  // Unique per run, so earlier runs' rows never collide.
+  const run = Date.now().toString().slice(-7);
+  const password = 'testpass123';
+
+  const api = () => request(app.getHttpServer());
+  const as = (token: string) => ({ Authorization: `Bearer ${token}` });
+  const url = (path: string) => `/api/v1${path}`;
+
+  let sellerToken: string;
+  let sellerId: string;
+  let buyerToken: string;
+  let adminToken: string;
+  let categoryId: string;
+  let listingId: string;
+  let orderId: string;
+
+  /** Signs up with a phone number and confirms the texted code. */
+  async function signUp(phone: string, fullName: string) {
+    await api()
+      .post(url('/auth/signup'))
+      .send({ phone, fullName, password })
+      .expect(201);
+    const res = await api()
+      .post(url('/auth/otp/verify'))
+      .send({ phone, code: codes.get(phone), purpose: 'SIGNUP' })
+      .expect(200);
+    return {
+      token: res.body.data.accessToken as string,
+      id: res.body.data.user.id as string,
+    };
+  }
+
+  async function createLiveListing(title: string) {
+    const draft = await api()
+      .post(url('/listings'))
+      .set(as(sellerToken))
+      .send({ categoryId })
+      .expect(201);
+    const id = draft.body.data.id as string;
+    await api()
+      .patch(url(`/listings/${id}`))
+      .set(as(sellerToken))
+      .send({ title, condition: 'VERY_GOOD', priceAed: '100' })
+      .expect(200);
+    await api()
+      .post(url(`/listings/${id}/photos`))
+      .set(as(sellerToken))
+      .send({ images: [{ url: `https://images.test/listings/${id}/1.jpg`, sortOrder: 0 }] })
+      .expect(200);
+    await api()
+      .patch(url(`/listings/${id}/publish`))
+      .set(as(sellerToken))
+      .send({ condition: 'VERY_GOOD', priceAed: '100' })
+      .expect(200);
+    return id;
+  }
+
+  async function notifications(token: string) {
+    const res = await api().get(url('/notifications')).set(as(token)).expect(200);
+    return {
+      titles: res.body.data.map((n: { title: string }) => n.title) as string[],
+      unread: res.body.meta.unreadCount as number,
+    };
+  }
+
+  beforeAll(async () => {
+    jest.spyOn(HttpThrottlerGuard.prototype, 'canActivate').mockResolvedValue(true);
+
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(OTP_DELIVERY)
+      .useValue({
+        async sendOtp(phone: string, code: string) {
+          codes.set(phone, code);
+        },
+      })
+      .overrideProvider(PAYMENT_PROVIDER)
+      .useValue(payments)
+      .overrideProvider(IMAGE_STORAGE)
+      .useValue({ createSignedUpload: () => ({}), isValidUrl: () => true })
+      .overrideProvider(SEARCH_PROVIDER)
+      .useValue({
+        async ensureIndex() {},
+        async upsert() {},
+        async remove() {},
+        async search() {
+          return { hits: [], estimatedTotal: 0 };
+        },
+      })
+      .overrideProvider(SearchSyncService)
+      .useValue({ async enqueue() {} })
+      .overrideProvider(SearchSyncWorker)
+      .useValue({})
+      .compile();
+
+    app = moduleRef.createNestApplication({ rawBody: true, logger: false });
+    configureApp(app);
+    await app.init();
+    prisma = app.get(PrismaService);
+
+    const category = await prisma.category.upsert({
+      where: { slug: 'e2e-bags' },
+      create: { name: 'E2E bags', slug: 'e2e-bags', sortOrder: 99, isActive: true },
+      update: {},
+    });
+    categoryId = category.id;
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  describe('signing up', () => {
+    it('creates an account once the phone code is confirmed', async () => {
+      const seller = await signUp(`+97150${run}`, 'Sample Seller');
+      sellerToken = seller.token;
+      sellerId = seller.id;
+
+      const me = await api().get(url('/users/me')).set(as(sellerToken)).expect(200);
+      expect(me.body.data.fullName).toBe('Sample Seller');
+    });
+
+    it('lets the account log in with its password', async () => {
+      const res = await api()
+        .post(url('/auth/login'))
+        .send({ identifier: `+97150${run}`, password })
+        .expect(200);
+      expect(res.body.data.accessToken).toBeTruthy();
+    });
+
+    it('refuses a wrong password', async () => {
+      await api()
+        .post(url('/auth/login'))
+        .send({ identifier: `+97150${run}`, password: 'wrongpass123' })
+        .expect(401);
+    });
+
+    it('refuses a phone number that is already registered', async () => {
+      const res = await api()
+        .post(url('/auth/signup'))
+        .send({ phone: `+97150${run}`, fullName: 'Someone Else', password })
+        .expect(409);
+      expect(res.body.error.errorCode).toBeTruthy();
+    });
+  });
+
+  describe('selling', () => {
+    it('does not publish a listing that has no photo', async () => {
+      const draft = await api()
+        .post(url('/listings'))
+        .set(as(sellerToken))
+        .send({ categoryId })
+        .expect(201);
+      const res = await api()
+        .patch(url(`/listings/${draft.body.data.id}/publish`))
+        .set(as(sellerToken))
+        .send({ condition: 'GOOD', priceAed: '50' })
+        .expect(422);
+      expect(res.body.error.errorCode).toBe('LISTING_MISSING_PHOTOS');
+    });
+
+    it('publishes a listing that anyone can then see', async () => {
+      listingId = await createLiveListing('E2E tote');
+      const res = await api().get(url(`/listings/${listingId}`)).expect(200);
+      expect(res.body.data.status).toBe('ACTIVE');
+    });
+
+    it('includes the listing in the sitemap feed', async () => {
+      const ids: string[] = [];
+      let cursor: string | null = null;
+      do {
+        const res: request.Response = await api()
+          .get(url(`/listings/sitemap?limit=1000${cursor ? `&cursor=${cursor}` : ''}`))
+          .expect(200);
+        ids.push(...res.body.data.map((l: { id: string }) => l.id));
+        cursor = res.body.meta.nextCursor;
+      } while (cursor);
+      expect(ids).toContain(listingId);
+    });
+  });
+
+  describe('buying', () => {
+    it('takes a buyer from checkout to a paid order', async () => {
+      buyerToken = (await signUp(`+97155${run}`, 'Sample Buyer')).token;
+      const address = await api()
+        .post(url('/addresses'))
+        .set(as(buyerToken))
+        .send({ line1: '1 Test Street', city: 'Dubai', emirate: 'Dubai' })
+        .expect(201);
+
+      const order = await api()
+        .post(url('/orders'))
+        .set(as(buyerToken))
+        .send({ listingIds: [listingId], addressId: address.body.data.id })
+        .expect(201);
+      orderId = order.body.data.orderId ?? order.body.data.id;
+      expect(order.body.data.checkoutUrl).toContain('https://checkout.test/');
+
+      // The buyer pays on the hosted page; the app then asks the provider.
+      const session = sessions.get(`cs_test_${orderId}`)!;
+      session.status = 'complete';
+      session.paymentStatus = 'paid';
+      const synced = await api()
+        .post(url(`/payments/orders/${orderId}/sync`))
+        .set(as(buyerToken))
+        .expect(200);
+      expect(synced.body.data.status).toBe('PAID_HELD');
+
+      const listing = await api().get(url(`/listings/${listingId}`)).expect(200);
+      expect(listing.body.data.status).toBe('SOLD');
+      expect((await notifications(sellerToken)).titles).toContain('Item sold');
+    });
+
+    it('releases 90% to the seller after shipping and receipt', async () => {
+      await api().post(url('/wallet/onboard')).set(as(sellerToken)).expect((res) => {
+        if (res.status >= 300) throw new Error(`onboard failed: ${res.status}`);
+      });
+      await prisma.sellerWallet.update({
+        where: { userId: sellerId },
+        data: { onboardingComplete: true },
+      });
+
+      await api()
+        .patch(url(`/orders/${orderId}/ship`))
+        .set(as(sellerToken))
+        .send({ courierName: 'Aramex', trackingNumber: 'E2E123' })
+        .expect(200);
+      const done = await api()
+        .patch(url(`/orders/${orderId}/confirm-receipt`))
+        .set(as(buyerToken))
+        .expect(200);
+      expect(done.body.data.status).toBe('RELEASED');
+
+      const entries = await prisma.walletTransaction.findMany({
+        where: { wallet: { userId: sellerId } },
+      });
+      expect(entries.map((e: { amountAed: unknown }) => Number(e.amountAed))).toContain(90);
+    });
+
+    it('tells the seller about a new review', async () => {
+      await api()
+        .post(url(`/orders/${orderId}/review`))
+        .set(as(buyerToken))
+        .send({ rating: 5, comment: 'As described.' })
+        .expect(201);
+      expect((await notifications(sellerToken)).titles).toContain('New review');
+    });
+
+    it('marks every notification as read at once', async () => {
+      await api().patch(url('/notifications/read-all')).set(as(sellerToken)).expect(204);
+      expect((await notifications(sellerToken)).unread).toBe(0);
+    });
+  });
+
+  describe('problems and moderation', () => {
+    beforeAll(async () => {
+      const admin = await signUp(`+97152${run}`, 'Sample Admin');
+      adminToken = admin.token;
+      await prisma.user.update({ where: { id: admin.id }, data: { role: 'ADMIN' } });
+      // The role is carried in the token, so sign in again.
+      const res = await api()
+        .post(url('/auth/login'))
+        .send({ identifier: `+97152${run}`, password })
+        .expect(200);
+      adminToken = res.body.data.accessToken;
+    });
+
+    it('alerts the seller and the admins when a dispute is opened', async () => {
+      const second = await createLiveListing('E2E scarf');
+      const address = await api().get(url('/addresses')).set(as(buyerToken)).expect(200);
+      const order = await api()
+        .post(url('/orders'))
+        .set(as(buyerToken))
+        .send({ listingIds: [second], addressId: address.body.data[0].id })
+        .expect(201);
+      const id = order.body.data.orderId ?? order.body.data.id;
+      const session = sessions.get(`cs_test_${id}`)!;
+      session.status = 'complete';
+      session.paymentStatus = 'paid';
+      await api().post(url(`/payments/orders/${id}/sync`)).set(as(buyerToken)).expect(200);
+
+      await api()
+        .post(url(`/orders/${id}/dispute`))
+        .set(as(buyerToken))
+        .send({ reason: 'ITEM_NOT_AS_DESCRIBED' })
+        .expect(201);
+
+      expect((await notifications(sellerToken)).titles).toContain('Dispute opened');
+      expect((await notifications(adminToken)).titles).toContain('Dispute to review');
+    });
+
+    it('keeps the admin screens away from ordinary users', async () => {
+      await api().get(url('/admin/users')).set(as(buyerToken)).expect(403);
+    });
+
+    it('removes a listing and tells its seller', async () => {
+      const third = await createLiveListing('E2E belt');
+      const found = await api()
+        .get(url('/admin/listings?q=E2E belt&status=ACTIVE'))
+        .set(as(adminToken))
+        .expect(200);
+      expect(found.body.data.map((l: { id: string }) => l.id)).toContain(third);
+
+      await api()
+        .patch(url(`/admin/listings/${third}/moderate`))
+        .set(as(adminToken))
+        .send({ status: 'REMOVED' })
+        .expect(200);
+      await api().get(url(`/listings/${third}`)).expect(404);
+      expect((await notifications(sellerToken)).titles).toContain('Listing removed');
+    });
+
+    it('will not bring back a listing its seller deleted', async () => {
+      const fourth = await createLiveListing('E2E hat');
+      await api().delete(url(`/listings/${fourth}`)).set(as(sellerToken)).expect(204);
+      const res = await api()
+        .patch(url(`/admin/listings/${fourth}/moderate`))
+        .set(as(adminToken))
+        .send({ status: 'ACTIVE' })
+        .expect(409);
+      expect(res.body.error.errorCode).toBe('ADMIN_LISTING_NOT_MODERATABLE');
+    });
+
+    it('finds a user and suspends them, ending their session', async () => {
+      const found = await api()
+        .get(url(`/admin/users?q=97155${run}`))
+        .set(as(adminToken))
+        .expect(200);
+      expect(found.body.data).toHaveLength(1);
+
+      await api()
+        .patch(url(`/admin/users/${found.body.data[0].id}/status`))
+        .set(as(adminToken))
+        .send({ status: 'SUSPENDED' })
+        .expect(200);
+      await api().get(url('/users/me')).set(as(buyerToken)).expect(401);
+    });
+
+    it('will not let an admin suspend an admin account', async () => {
+      const me = await api().get(url('/users/me')).set(as(adminToken)).expect(200);
+      const res = await api()
+        .patch(url(`/admin/users/${me.body.data.id}/status`))
+        .set(as(adminToken))
+        .send({ status: 'SUSPENDED' })
+        .expect(403);
+      expect(res.body.error.errorCode).toBe('ADMIN_USER_PROTECTED');
+    });
+  });
+});

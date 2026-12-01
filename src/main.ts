@@ -1,13 +1,10 @@
-import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Logger } from 'nestjs-pino';
-import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
-import { HttpExceptionFilter } from './common/filters/http-exception.filter';
-import { TransformInterceptor } from './common/interceptors/transform.interceptor';
+import { configureApp } from './common/configure-app';
 import type { AppConfig } from './config/configuration';
 
 async function bootstrap(): Promise<void> {
@@ -20,7 +17,7 @@ async function bootstrap(): Promise<void> {
 
   const config = app.get(ConfigService<AppConfig, true>);
 
-  app.setGlobalPrefix('api/v1');
+  configureApp(app);
   // Behind Railway/Cloudflare the socket peer is the proxy; without this every client
   // shares one IP for rate limiting and `req.secure` is always false.
   const trustProxyHops = config.get('TRUST_PROXY_HOPS', { infer: true });
@@ -31,7 +28,6 @@ async function bootstrap(): Promise<void> {
     );
   }
   app.use(helmet());
-  app.use(cookieParser());
   app.enableCors({
     origin: config
       .get('CORS_ORIGINS', { infer: true })
@@ -40,17 +36,6 @@ async function bootstrap(): Promise<void> {
       .filter(Boolean),
     credentials: true,
   });
-
-  app.useGlobalPipes(
-    new ValidationPipe({
-      whitelist: true,
-      forbidNonWhitelisted: true,
-      transform: true,
-      transformOptions: { enableImplicitConversion: true },
-    }),
-  );
-  app.useGlobalFilters(new HttpExceptionFilter());
-  app.useGlobalInterceptors(new TransformInterceptor());
 
   const swaggerConfig = new DocumentBuilder()
     .setTitle('Repose API')
