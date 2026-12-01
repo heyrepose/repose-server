@@ -5,13 +5,16 @@ import {
   Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import {
+  DisputeResolution,
   ListingStatus,
   OrderStatus,
+  Payment,
+  PaymentStatus,
   Prisma,
-  UserRole,
-  UserStatus,
+  WalletTxType,
 } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import type { AppConfig } from '../../config/configuration';
@@ -21,7 +24,9 @@ import { AddressesService } from '../addresses/addresses.service';
 import { AddressNotFoundException } from '../addresses/addresses.errors';
 import { ListingNotAvailableException } from '../listings/listings.errors';
 import { NotificationsService } from '../notifications/notifications.service';
+import { PaymentRejectedException } from '../payments/payments.errors';
 import { PaymentsService } from '../payments/payments.service';
+import { ListingEvents } from '../search/search.constants';
 import { WalletService } from '../wallet/wallet.service';
 import {
   CreateOrderDto,
@@ -32,6 +37,10 @@ import {
 import { computeOrderTotals, computeSellerNet } from './money.util';
 import { OrderStateMachine } from './order-state-machine.service';
 import {
+  DisputeAlreadyDecidedException,
+  DisputeNotOpenException,
+  DisputePaymentUnavailableException,
+  DisputeSellerAlreadyPaidException,
   OrderForbiddenException,
   OrderNotCancellableException,
   OrderNotFoundException,
@@ -77,6 +86,7 @@ export class OrdersService {
     @Inject(forwardRef(() => WalletService))
     private readonly wallet: WalletService,
     private readonly notifications: NotificationsService,
+    private readonly events: EventEmitter2,
   ) {}
 
   async create(buyerId: string, dto: CreateOrderDto) {
@@ -326,7 +336,8 @@ export class OrdersService {
       { deliveredAt: new Date() },
     );
 
-    await this.creditSellersAndRelease(orderId, userId);
+    // Receipt is confirmed even if crediting has to be retried.
+    await this.releaseOrRetryLater(orderId, userId);
 
     return this.getById(userId, orderId);
   }
@@ -385,37 +396,21 @@ export class OrdersService {
     return this.getById(userId, orderId);
   }
 
-  /** Tells the other side of the order, and the admins who have to review it. */
+  /** Tells the other side of the order. Staff see it on the admin dashboard. */
   private async notifyDispute(
     orderId: string,
     openedBy: string,
     parties: string[],
   ): Promise<void> {
     try {
-      const admins = await this.prisma.user.findMany({
-        where: { role: UserRole.ADMIN, status: UserStatus.ACTIVE },
-        select: { id: true },
-      });
-      const others = new Set(parties.filter((id) => id !== openedBy));
-
-      for (const userId of others) {
+      for (const userId of new Set(parties)) {
+        if (userId === openedBy) continue;
         await this.notifications.dispatch({
           userId,
           type: 'ORDER_UPDATE',
           title: 'Dispute opened',
           body: 'A problem was reported on your order. Our team will review it.',
           data: { route: 'order', orderId },
-          essential: true,
-        });
-      }
-      for (const { id } of admins) {
-        if (id === openedBy || others.has(id)) continue;
-        await this.notifications.dispatch({
-          userId: id,
-          type: 'SYSTEM',
-          title: 'Dispute to review',
-          body: `Order ${orderId.slice(0, 8).toUpperCase()} has a new dispute.`,
-          data: { route: 'admin' },
           essential: true,
         });
       }
@@ -520,7 +515,7 @@ export class OrdersService {
           `Auto-confirmed after ${days} days`,
           { deliveredAt: new Date() },
         );
-        await this.creditSellersAndRelease(order.id, null);
+        await this.releaseOrRetryLater(order.id, null);
         this.logger.log(`Auto-confirmed order ${order.id}`);
       } catch (err) {
         this.logger.warn(
@@ -530,45 +525,237 @@ export class OrdersService {
     }
   }
 
+  /**
+   * Moves a delivered (or disputed) order to RELEASED and credits its sellers in
+   * one transaction: both happen, once, or neither does.
+   */
   private async creditSellersAndRelease(
     orderId: string,
     actorId: string | null,
+    note = 'Seller proceeds credited (pending clearance)',
+    extra?: Prisma.OrderUpdateInput,
   ): Promise<void> {
     const rate = this.config.get('COMMISSION_RATE', { infer: true });
-    const order = await this.prisma.order.findUnique({
-      where: { id: orderId },
-      include: { items: true },
-    });
-    if (!order) return;
+    const items = await this.prisma.orderItem.findMany({ where: { orderId } });
 
     const bySeller = new Map<string, Decimal>();
-    for (const item of order.items) {
+    for (const item of items) {
       const prev = bySeller.get(item.sellerId) ?? new Decimal(0);
       bySeller.set(item.sellerId, prev.plus(item.priceAed));
     }
 
-    for (const [sellerId, subtotal] of bySeller) {
-      const net = computeSellerNet(subtotal, rate);
-      await this.wallet.creditPending(sellerId, net, orderId);
-    }
+    await this.stateMachine.transition(
+      orderId,
+      OrderStatus.RELEASED,
+      actorId,
+      note,
+      extra,
+      async (tx) => {
+        // Only money still being held can go to a seller.
+        const held = await tx.payment.updateMany({
+          where: { orderId, status: PaymentStatus.CAPTURED },
+          data: { status: PaymentStatus.RELEASED, releasedAt: new Date() },
+        });
+        if (held.count === 0) throw new DisputePaymentUnavailableException();
+        for (const [sellerId, subtotal] of bySeller) {
+          const net = computeSellerNet(subtotal, rate);
+          await this.wallet.creditPending(tx, sellerId, net, orderId);
+        }
+      },
+    );
+  }
 
-    const fresh = await this.prisma.order.findUnique({ where: { id: orderId } });
-    if (fresh?.status === OrderStatus.DELIVERED) {
-      await this.stateMachine.transition(
-        orderId,
-        OrderStatus.RELEASED,
-        actorId,
-        'Seller proceeds credited (pending clearance)',
+  /** Releases an order, leaving it for the hourly retry if that fails. */
+  private async releaseOrRetryLater(
+    orderId: string,
+    actorId: string | null,
+  ): Promise<void> {
+    try {
+      await this.creditSellersAndRelease(orderId, actorId);
+    } catch (err) {
+      this.logger.error(
+        `Could not release order ${orderId}; will retry: ${(err as Error).message}`,
       );
     }
+  }
 
-    await this.prisma.payment.updateMany({
-      where: { orderId },
-      data: {
-        status: 'RELEASED',
-        releasedAt: new Date(),
+  /** Delivered orders whose seller was never credited. */
+  @Cron(CronExpression.EVERY_HOUR)
+  async cronReleaseDelivered(): Promise<void> {
+    const stuck = await this.prisma.order.findMany({
+      where: {
+        status: OrderStatus.DELIVERED,
+        payment: { is: { status: PaymentStatus.CAPTURED } },
       },
+      select: { id: true },
+      orderBy: { updatedAt: 'asc' },
+      take: 50,
     });
+    for (const { id } of stuck) await this.releaseOrRetryLater(id, null);
+  }
+
+  /**
+   * An admin's decision on a dispute: full refund to the buyer, or payment to the
+   * seller. Safe to repeat with the same decision.
+   */
+  async resolveDispute(
+    orderId: string,
+    adminId: string,
+    resolution: DisputeResolution,
+    note: string,
+  ): Promise<void> {
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      include: { items: true, payment: true },
+    });
+    if (!order) throw new OrderNotFoundException();
+    if (order.status !== OrderStatus.DISPUTED) {
+      throw new DisputeNotOpenException();
+    }
+    const payment = order.payment;
+    if (!payment || payment.status !== PaymentStatus.CAPTURED) {
+      throw new DisputePaymentUnavailableException();
+    }
+    if (resolution === DisputeResolution.REFUND_BUYER) {
+      const credited = await this.prisma.walletTransaction.count({
+        where: { type: WalletTxType.SALE_CREDIT, referenceOrderId: orderId },
+      });
+      // Refunding now would pay the money out twice.
+      if (credited > 0) throw new DisputeSellerAlreadyPaidException();
+    }
+
+    // Claim the decision before moving money.
+    const claimed = await this.prisma.order.updateMany({
+      where: {
+        id: orderId,
+        status: OrderStatus.DISPUTED,
+        OR: [
+          { disputeResolution: null },
+          { disputeResolution: resolution },
+        ],
+      },
+      data: { disputeResolution: resolution },
+    });
+    if (claimed.count === 0) throw new DisputeAlreadyDecidedException();
+
+    const decision: Prisma.OrderUpdateInput = {
+      disputeResolvedAt: new Date(),
+      disputeResolvedById: adminId,
+      disputeResolutionNote: note,
+    };
+
+    if (resolution === DisputeResolution.PAY_SELLER) {
+      await this.creditSellersAndRelease(
+        orderId,
+        adminId,
+        'Dispute resolved: paid to the seller',
+        decision,
+      );
+    } else {
+      await this.refundDisputed(order, payment, adminId, decision);
+    }
+
+    await this.notifyResolution(orderId, resolution, [
+      order.buyerId,
+      ...order.items.map((i) => i.sellerId),
+    ]);
+  }
+
+  private async refundDisputed(
+    order: Prisma.OrderGetPayload<{ include: { items: true } }>,
+    payment: Payment,
+    adminId: string,
+    decision: Prisma.OrderUpdateInput,
+  ): Promise<void> {
+    if (!payment.providerIntentId) {
+      throw new DisputePaymentUnavailableException();
+    }
+    try {
+      await this.payments.refund(
+        payment.providerIntentId,
+        `dispute_refund_${order.id}`,
+      );
+    } catch (err) {
+      // Refused: nothing moved, so the decision can be changed. Otherwise the
+      // claim stays and only the same decision can be tried again.
+      if (err instanceof PaymentRejectedException) {
+        await this.prisma.order.updateMany({
+          where: { id: order.id, status: OrderStatus.DISPUTED },
+          data: { disputeResolution: null },
+        });
+      }
+      throw err;
+    }
+
+    try {
+      await this.stateMachine.transition(
+        order.id,
+        OrderStatus.REFUNDED,
+        adminId,
+        'Dispute resolved: refunded to the buyer',
+        decision,
+        async (tx) => {
+          await tx.payment.update({
+            where: { id: payment.id },
+            data: { status: PaymentStatus.REFUNDED, refundedAt: new Date() },
+          });
+          for (const item of order.items) {
+            await tx.user.updateMany({
+              where: { id: item.sellerId, itemsSoldCount: { gt: 0 } },
+              data: { itemsSoldCount: { decrement: 1 } },
+            });
+            // Back on sale only if the item never left the seller.
+            if (!order.shippedAt) {
+              await tx.listing.updateMany({
+                where: { id: item.listingId, status: ListingStatus.SOLD },
+                data: { status: ListingStatus.ACTIVE, soldAt: null },
+              });
+            }
+          }
+        },
+      );
+    } catch (err) {
+      // Stripe's webhook may have recorded the refund first.
+      const current = await this.prisma.order.findUnique({
+        where: { id: order.id },
+      });
+      if (current?.status !== OrderStatus.REFUNDED) throw err;
+      await this.prisma.order.update({
+        where: { id: order.id },
+        data: decision,
+      });
+    }
+
+    if (!order.shippedAt) {
+      for (const item of order.items) {
+        this.events.emit(ListingEvents.Changed, { listingId: item.listingId });
+      }
+    }
+  }
+
+  private async notifyResolution(
+    orderId: string,
+    resolution: DisputeResolution,
+    parties: string[],
+  ): Promise<void> {
+    const body =
+      resolution === DisputeResolution.REFUND_BUYER
+        ? 'The dispute was decided: the buyer has been refunded in full.'
+        : 'The dispute was decided: payment has been released to the seller.';
+    for (const userId of new Set(parties)) {
+      try {
+        await this.notifications.dispatch({
+          userId,
+          type: 'ORDER_UPDATE',
+          title: 'Dispute resolved',
+          body,
+          data: { route: 'order', orderId },
+          essential: true,
+        });
+      } catch (err) {
+        this.logger.warn(`Resolution alert failed: ${(err as Error).message}`);
+      }
+    }
   }
 
   private async requireSellerOrder(userId: string, orderId: string) {

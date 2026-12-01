@@ -8,6 +8,8 @@ import { TokensService } from '../tokens.service';
 export interface JwtPayload {
   sub: string;
   role: string;
+  /** `staff` marks an employee's token; shop tokens have no type. */
+  typ?: 'staff';
   email?: string | null;
   phone?: string | null;
   /** Set by the JWT library on issue/verify. */
@@ -39,7 +41,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   async validate(payload: JwtPayload) {
-    if (!payload?.sub) throw new UnauthorizedException();
+    if (!payload?.sub || payload.typ) throw new UnauthorizedException();
 
     // Bans, password changes, logout-everywhere and account deletion invalidate
     // outstanding access tokens immediately instead of waiting for them to expire.

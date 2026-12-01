@@ -38,3 +38,39 @@ export class OrderNotShippableException extends DomainException {
     super('ORDER_NOT_SHIPPABLE', 'Order cannot be marked as shipped', 422);
   }
 }
+
+export class DisputeNotOpenException extends DomainException {
+  constructor() {
+    super('DISPUTE_NOT_OPEN', 'This order has no open dispute', 409);
+  }
+}
+
+export class DisputeAlreadyDecidedException extends DomainException {
+  constructor() {
+    super(
+      'DISPUTE_ALREADY_DECIDED',
+      'A different decision is already in progress for this dispute',
+      409,
+    );
+  }
+}
+
+export class DisputePaymentUnavailableException extends DomainException {
+  constructor() {
+    super(
+      'DISPUTE_PAYMENT_UNAVAILABLE',
+      'There is no held payment to settle for this order',
+      409,
+    );
+  }
+}
+
+export class DisputeSellerAlreadyPaidException extends DomainException {
+  constructor() {
+    super(
+      'DISPUTE_SELLER_ALREADY_PAID',
+      'The seller has already been credited for this order, so it cannot be refunded here',
+      409,
+    );
+  }
+}

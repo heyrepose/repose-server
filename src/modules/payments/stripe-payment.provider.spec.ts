@@ -41,7 +41,7 @@ describe('StripePaymentProvider', () => {
       ['createCheckoutSession', () => provider.createCheckoutSession({} as never)],
       ['retrieveCheckoutSession', () => provider.retrieveCheckoutSession('cs_1')],
       ['refundPaymentIntent', () => provider.refundPaymentIntent('pi_1', 'k')],
-      ['createPayout', () => provider.createPayout({ stripeAccountId: 'a', amountAed: D(1) })],
+      ['createPayout', () => provider.createPayout({ stripeAccountId: 'a', amountAed: D(1), reference: 'r' })],
       [
         'createConnectOnboardingLink',
         () =>

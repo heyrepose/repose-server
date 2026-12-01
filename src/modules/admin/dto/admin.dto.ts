@@ -1,15 +1,22 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { ListingStatus, UserStatus } from '@prisma/client';
-import { Type } from 'class-transformer';
+import {
+  DisputeResolution,
+  ListingStatus,
+  OrderStatus,
+  UserStatus,
+} from '@prisma/client';
+import { Transform, Type } from 'class-transformer';
 import {
   IsBoolean,
   IsEnum,
   IsInt,
   IsOptional,
   IsString,
+  Matches,
   Max,
   MaxLength,
   Min,
+  MinLength,
 } from 'class-validator';
 
 /** Moderation targets: only statuses an admin may set. */
@@ -42,7 +49,17 @@ export class AdminListQueryDto extends AdminReportsQueryDto {
   q?: string;
 }
 
+export enum CustomerKind {
+  BUYERS = 'BUYERS',
+  SELLERS = 'SELLERS',
+}
+
 export class AdminUsersQueryDto extends AdminListQueryDto {
+  @ApiPropertyOptional({ enum: CustomerKind })
+  @IsOptional()
+  @IsEnum(CustomerKind)
+  kind?: CustomerKind;
+
   @ApiPropertyOptional({ enum: UserStatus })
   @IsOptional()
   @IsEnum(UserStatus)
@@ -92,4 +109,46 @@ export class UpdateUserStatusDto {
   @IsString()
   @MaxLength(2000)
   note?: string;
+}
+
+export class AdminOrdersQueryDto extends AdminListQueryDto {
+  @ApiPropertyOptional({ example: '2026-11-01' })
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'from must be a date (YYYY-MM-DD)' })
+  from?: string;
+
+  @ApiPropertyOptional({ example: '2026-11-30' })
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'to must be a date (YYYY-MM-DD)' })
+  to?: string;
+
+  @ApiPropertyOptional({ enum: OrderStatus })
+  @IsOptional()
+  @IsEnum(OrderStatus)
+  status?: OrderStatus;
+}
+
+export class ResolveDisputeDto {
+  @ApiProperty({ enum: DisputeResolution })
+  @IsEnum(DisputeResolution)
+  resolution!: DisputeResolution;
+
+  @ApiProperty({ description: 'Why, for the record', minLength: 5 })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @MinLength(5)
+  @MaxLength(2000)
+  note!: string;
+}
+
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+export class FinanceQueryDto {
+  @ApiProperty({ example: '2026-11-01' })
+  @Matches(DAY, { message: 'from must be a date (YYYY-MM-DD)' })
+  from!: string;
+
+  @ApiProperty({ example: '2026-11-30' })
+  @Matches(DAY, { message: 'to must be a date (YYYY-MM-DD)' })
+  to!: string;
 }

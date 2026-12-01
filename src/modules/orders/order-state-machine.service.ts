@@ -43,6 +43,8 @@ export class OrderStateMachine {
   /**
    * Atomically updates Order.status and appends OrderStatusHistory.
    * Never call prisma.order.update({ status }) outside this method.
+   * `alongside` runs in the same transaction, so writes that must happen exactly
+   * once with a status change (crediting a seller, say) can't be half done.
    */
   async transition(
     orderId: string,
@@ -50,6 +52,7 @@ export class OrderStateMachine {
     actorId: string | null,
     note?: string,
     extra?: Prisma.OrderUpdateInput,
+    alongside?: (tx: Prisma.TransactionClient) => Promise<void>,
   ): Promise<Order> {
     const updated = await this.prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({ where: { id: orderId } });
@@ -58,13 +61,18 @@ export class OrderStateMachine {
         throw new OrderInvalidTransitionException(order.status, toStatus);
       }
 
-      const next = await tx.order.update({
-        where: { id: orderId },
+      // Conditional on the status just read: of two callers, only one wins.
+      const claimed = await tx.order.updateMany({
+        where: { id: orderId, status: order.status },
         data: {
           status: toStatus,
-          ...extra,
+          ...(extra as Prisma.OrderUpdateManyMutationInput),
         },
       });
+      if (claimed.count === 0) {
+        throw new OrderInvalidTransitionException(order.status, toStatus);
+      }
+      const next = await tx.order.findUniqueOrThrow({ where: { id: orderId } });
 
       await tx.orderStatusHistory.create({
         data: {
@@ -74,6 +82,8 @@ export class OrderStateMachine {
           note,
         },
       });
+
+      await alongside?.(tx);
 
       return next;
     });

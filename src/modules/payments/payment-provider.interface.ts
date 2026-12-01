@@ -57,6 +57,8 @@ export interface CreateConnectOnboardingResult {
 export interface CreatePayoutInput {
   stripeAccountId: string;
   amountAed: Decimal;
+  /** Our id for this payout. Sending it again can't pay twice. */
+  reference: string;
 }
 
 export interface ConstructedWebhookEvent {
@@ -74,6 +76,8 @@ export interface PaymentProvider {
     input: CreateConnectOnboardingInput,
   ): Promise<CreateConnectOnboardingResult>;
   createPayout(input: CreatePayoutInput): Promise<{ id: string }>;
+  /** The payout made for a reference, or null if the provider has none. */
+  findPayout(reference: string): Promise<{ id: string } | null>;
   /** Verifies the Stripe-Signature header; always — there is no unsigned/mock path. */
   constructWebhookEvent(
     rawBody: Buffer | string,

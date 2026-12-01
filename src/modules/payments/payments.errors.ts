@@ -57,3 +57,17 @@ export class PaymentAmountMismatchException extends DomainException {
     );
   }
 }
+
+/**
+ * The provider definitely refused: nothing happened and no money moved. Any other
+ * provider error leaves the outcome unknown.
+ */
+export class PaymentRejectedException extends DomainException {
+  constructor() {
+    super(
+      'PAYMENT_REJECTED',
+      'The payment provider refused this request',
+      502,
+    );
+  }
+}

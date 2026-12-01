@@ -61,7 +61,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         secret: opts.secret,
         algorithms: opts.algorithms,
       });
-      if (!payload?.sub) throw new Error('missing sub');
+      if (!payload?.sub || payload.typ) throw new Error('not a shop token');
       client.data.userId = payload.sub;
       await client.join(`user:${payload.sub}`);
     } catch (err) {

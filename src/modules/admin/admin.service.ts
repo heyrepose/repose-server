@@ -1,10 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   ListingStatus,
   OrderStatus,
   Prisma,
-  UserRole,
   UserStatus,
 } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
@@ -12,12 +11,19 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { TokensService } from '../auth/tokens.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ListingEvents } from '../search/search.constants';
+import { AdminActivityService } from './admin-activity.service';
+import { dayRange, uaeDate } from './admin-finance.util';
+import {
+  can,
+  maskEmail,
+  maskPhone,
+  StaffPrincipal,
+} from './admin.permissions';
 import {
   AdminCategoryNotFoundException,
   AdminListingNotFoundException,
   AdminListingNotModeratableException,
   AdminUserNotFoundException,
-  AdminUserProtectedException,
 } from './admin.errors';
 import {
   AdminListingsQueryDto,
@@ -64,6 +70,18 @@ function asAttrs(
   return {};
 }
 
+/** `{ ALL: 12, ACTIVE: 9, … }` for the count tiles above a list. */
+function statusCounts(
+  groups: Array<{ status: string; _count: { _all: number } }>,
+): Record<string, number> {
+  const counts: Record<string, number> = { ALL: 0 };
+  for (const group of groups) {
+    counts[group.status] = group._count._all;
+    counts.ALL += group._count._all;
+  }
+  return counts;
+}
+
 @Injectable()
 export class AdminService {
   private readonly logger = new Logger(AdminService.name);
@@ -73,50 +91,163 @@ export class AdminService {
     private readonly events: EventEmitter2,
     private readonly tokens: TokensService,
     private readonly notifications: NotificationsService,
+    private readonly activity: AdminActivityService,
   ) {}
 
-  async listUsers(query: AdminUsersQueryDto) {
+  /** Every category, including hidden ones, so they can be switched back on. */
+  async listCategories() {
+    const rows = await this.prisma.category.findMany({
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+    });
+    return rows.map((c) => ({
+      id: c.id,
+      name: c.name,
+      slug: c.slug,
+      sortOrder: c.sortOrder,
+      isActive: c.isActive,
+    }));
+  }
+
+  async listUsers(query: AdminUsersQueryDto, staff: StaffPrincipal) {
+    const full = can(staff, 'customers:contact');
     const limit = query.limit ?? 20;
     const q = query.q?.trim();
     const match = { contains: q, mode: 'insensitive' as const };
 
+    const base: Prisma.UserWhereInput = {
+      deletedAt: null,
+      ...(query.kind === 'BUYERS' ? { ordersAsBuyer: { some: {} } } : {}),
+      ...(query.kind === 'SELLERS' ? { listings: { some: {} } } : {}),
+    };
     const rows = await this.prisma.user.findMany({
       where: {
-        deletedAt: null,
+        ...base,
         ...(query.status ? { status: query.status } : {}),
         ...(q
           ? {
               OR: [
                 { fullName: match },
                 { username: match },
-                { email: match },
-                { phone: match },
+                // Searching hidden fields would reveal them a letter at a time.
+                ...(full ? [{ email: match }, { phone: match }] : []),
               ],
             }
           : {}),
       },
-      include: { _count: { select: { listings: true } } },
+      include: { _count: { select: { listings: true, ordersAsBuyer: true } } },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: limit + 1,
       ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
     });
-
     const page = rows.slice(0, limit);
+
+    const byStatus = await this.prisma.user.groupBy({
+      by: ['status'],
+      where: base,
+      _count: { _all: true },
+    });
+
     return {
       data: page.map((u) => ({
         id: u.id,
         fullName: u.fullName,
         username: u.username,
-        email: u.email,
-        phone: u.phone,
-        role: u.role,
+        avatarUrl: u.avatarUrl,
+        email: full ? u.email : maskEmail(u.email),
+        phone: full ? u.phone : maskPhone(u.phone),
         status: u.status,
         listingCount: u._count.listings,
+        orderCount: u._count.ordersAsBuyer,
         createdAt: u.createdAt.toISOString(),
       })),
       meta: {
         nextCursor: rows.length > limit ? page[page.length - 1].id : null,
+        counts: statusCounts(byStatus),
       },
+    };
+  }
+
+  /** Everything the side panel shows about one buyer or seller. */
+  async getUser(userId: string, staff: StaffPrincipal) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: {
+        wallet: true,
+        _count: {
+          select: { listings: true, ordersAsBuyer: true, reviewsReceived: true },
+        },
+      },
+    });
+    if (!user || user.deletedAt) throw new AdminUserNotFoundException();
+
+    const canListings = can(staff, 'listings:view');
+    const canOrders = can(staff, 'orders:view');
+    const order = {
+      select: { id: true, status: true, totalAed: true, createdAt: true },
+      orderBy: { createdAt: 'desc' as const },
+      take: 10,
+    };
+    const [listings, bought, sold] = await Promise.all([
+      canListings
+        ? this.prisma.listing.findMany({
+            where: { sellerId: userId },
+            select: { id: true, title: true, status: true, priceAed: true },
+            orderBy: { createdAt: 'desc' },
+            take: 10,
+          })
+        : [],
+      canOrders
+        ? this.prisma.order.findMany({ where: { buyerId: userId }, ...order })
+        : [],
+      canOrders
+        ? this.prisma.order.findMany({
+            where: { items: { some: { sellerId: userId } } },
+            ...order,
+          })
+        : [],
+    ]);
+
+    const full = can(staff, 'customers:contact');
+    const orderRow = (o: (typeof bought)[number]) => ({
+      id: o.id,
+      status: o.status,
+      totalAed: o.totalAed.toFixed(2),
+      createdAt: o.createdAt.toISOString(),
+    });
+
+    return {
+      id: user.id,
+      fullName: user.fullName,
+      username: user.username,
+      avatarUrl: user.avatarUrl,
+      bio: user.bio,
+      email: full ? user.email : maskEmail(user.email),
+      phone: full ? user.phone : maskPhone(user.phone),
+      status: user.status,
+      isPhoneVerified: user.isPhoneVerified,
+      isEmailVerified: user.isEmailVerified,
+      ratingAvg: Number(user.ratingAvg),
+      ratingCount: user.ratingCount,
+      listingCount: user._count.listings,
+      orderCount: user._count.ordersAsBuyer,
+      createdAt: user.createdAt.toISOString(),
+      lastActiveAt: user.lastActiveAt?.toISOString() ?? null,
+      wallet:
+        can(staff, 'finance:view') && user.wallet
+          ? {
+              balanceAed: user.wallet.balanceAed.toFixed(2),
+              pendingAed: user.wallet.pendingAed.toFixed(2),
+              onboardingComplete: user.wallet.onboardingComplete,
+            }
+          : null,
+      listings: listings.map((l) => ({
+        id: l.id,
+        title: l.title,
+        status: l.status,
+        priceAed: l.priceAed?.toFixed(2) ?? null,
+      })),
+      ordersBought: bought.map(orderRow),
+      ordersSold: sold.map(orderRow),
     };
   }
 
@@ -148,6 +279,10 @@ export class AdminService {
     });
 
     const page = rows.slice(0, limit);
+    const byStatus = await this.prisma.listing.groupBy({
+      by: ['status'],
+      _count: { _all: true },
+    });
     return {
       data: page.map((l) => ({
         id: l.id,
@@ -163,6 +298,7 @@ export class AdminService {
       })),
       meta: {
         nextCursor: rows.length > limit ? page[page.length - 1].id : null,
+        counts: statusCounts(byStatus),
       },
     };
   }
@@ -222,7 +358,11 @@ export class AdminService {
     };
   }
 
-  async moderateListing(listingId: string, dto: ModerateListingDto) {
+  async moderateListing(
+    listingId: string,
+    dto: ModerateListingDto,
+    actorId: string,
+  ) {
     const listing = await this.prisma.listing.findUnique({
       where: { id: listingId },
     });
@@ -271,6 +411,18 @@ export class AdminService {
     }
 
     await this.notifySeller(listing, dto.status);
+    await this.activity.record({
+      actorId,
+      action: 'listing.moderate',
+      targetType: 'listing',
+      targetId: listingId,
+      details: {
+        from: listing.status,
+        to: dto.status,
+        title: listing.title,
+        ...(dto.note ? { note: dto.note } : {}),
+      },
+    });
 
     if (dto.note) {
       this.logger.log(
@@ -334,7 +486,11 @@ export class AdminService {
     }
   }
 
-  async updateCategory(categoryId: string, dto: UpdateCategoryAdminDto) {
+  async updateCategory(
+    categoryId: string,
+    dto: UpdateCategoryAdminDto,
+    actorId: string,
+  ) {
     const existing = await this.prisma.category.findUnique({
       where: { id: categoryId },
     });
@@ -346,6 +502,14 @@ export class AdminService {
         ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
         ...(dto.sortOrder !== undefined ? { sortOrder: dto.sortOrder } : {}),
       },
+    });
+
+    await this.activity.record({
+      actorId,
+      action: 'category.update',
+      targetType: 'category',
+      targetId: categoryId,
+      details: { name: category.name, ...dto },
     });
 
     return {
@@ -363,16 +527,14 @@ export class AdminService {
   async updateUserStatus(
     userId: string,
     dto: UpdateUserStatusDto,
-    actorId: string,
+    staff: StaffPrincipal,
   ) {
     const existing = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!existing || existing.deletedAt) throw new AdminUserNotFoundException();
-    // Stops an admin locking themselves or another admin out.
-    if (
-      dto.status !== UserStatus.ACTIVE &&
-      (existing.role === UserRole.ADMIN || userId === actorId)
-    ) {
-      throw new AdminUserProtectedException();
+    const involvesBan =
+      dto.status === UserStatus.BANNED || existing.status === UserStatus.BANNED;
+    if (involvesBan && !can(staff, 'customers:ban')) {
+      throw new ForbiddenException('Your role does not allow banning');
     }
 
     const user = await this.prisma.user.update({
@@ -385,24 +547,23 @@ export class AdminService {
       await this.tokens.endAllSessions(userId);
     }
 
-    this.logger.log(
-      `User ${userId} status → ${dto.status} by ${actorId}` +
-        (dto.note ? `: ${dto.note}` : ''),
-    );
+    await this.activity.record({
+      actorId: staff.id,
+      action: 'user.status',
+      targetType: 'user',
+      targetId: userId,
+      details: {
+        from: existing.status,
+        to: dto.status,
+        name: user.fullName,
+        ...(dto.note ? { note: dto.note } : {}),
+      },
+    });
 
-    return {
-      id: user.id,
-      email: user.email,
-      phone: user.phone,
-      fullName: user.fullName,
-      username: user.username,
-      role: user.role,
-      status: user.status,
-      createdAt: user.createdAt.toISOString(),
-    };
+    return { id: user.id, status: user.status };
   }
 
-  async dashboard() {
+  async dashboard(staff: StaffPrincipal) {
     const now = new Date();
     const startOfToday = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
@@ -410,9 +571,13 @@ export class AdminService {
     const startOfWeek = new Date(startOfToday);
     startOfWeek.setUTCDate(startOfWeek.getUTCDate() - 7);
 
+    // Paid for and not given back.
     const gmvStatuses: OrderStatus[] = [
-      OrderStatus.RELEASED,
       OrderStatus.PAID_HELD,
+      OrderStatus.SHIPPED,
+      OrderStatus.DELIVERED,
+      OrderStatus.DISPUTED,
+      OrderStatus.RELEASED,
     ];
 
     const [
@@ -422,6 +587,7 @@ export class AdminService {
       ordersThisWeek,
       gmvAgg,
       pendingModerationCount,
+      openDisputeCount,
     ] = await Promise.all([
       this.prisma.user.count({ where: { status: UserStatus.ACTIVE } }),
       this.prisma.listing.count({ where: { status: ListingStatus.ACTIVE } }),
@@ -436,17 +602,56 @@ export class AdminService {
         _sum: { totalAed: true },
       }),
       this.prisma.listing.count({ where: { status: ListingStatus.FLAGGED } }),
+      this.prisma.order.count({ where: { status: OrderStatus.DISPUTED } }),
     ]);
 
     const gmv = gmvAgg._sum.totalAed ?? new Decimal(0);
 
+    const money = can(staff, 'finance:view');
+    const byStatus = await this.prisma.order.groupBy({
+      by: ['status'],
+      _count: { _all: true },
+    });
+
+    // The last 14 UAE days, including today, with empty days filled in.
+    let salesByDay: Array<{ date: string; salesAed: string }> | null = null;
+    if (money) {
+      const to = uaeDate(now);
+      const from = uaeDate(new Date(now.getTime() - 13 * 86_400_000));
+      const paid = await this.prisma.order.findMany({
+        where: { payment: { is: { capturedAt: dayRange(from, to) } } },
+        select: {
+          status: true,
+          totalAed: true,
+          payment: { select: { capturedAt: true } },
+        },
+      });
+      const totals = new Map<string, Decimal>();
+      for (const o of paid) {
+        if (o.status === 'REFUNDED' || o.status === 'CANCELLED') continue;
+        const date = uaeDate(o.payment!.capturedAt!);
+        totals.set(date, (totals.get(date) ?? new Decimal(0)).plus(o.totalAed));
+      }
+      salesByDay = Array.from({ length: 14 }, (_, i) => {
+        const date = uaeDate(
+          new Date(now.getTime() - (13 - i) * 86_400_000),
+        );
+        return { date, salesAed: (totals.get(date) ?? new Decimal(0)).toFixed(2) };
+      });
+    }
+
     return {
+      ordersByStatus: Object.fromEntries(
+        byStatus.map((s) => [s.status, s._count._all]),
+      ),
+      salesByDay,
       userCount,
       activeListings,
       ordersToday,
       ordersThisWeek,
-      gmvAed: gmv.toFixed(2),
+      gmvAed: money ? gmv.toFixed(2) : null,
       pendingModerationCount,
+      openDisputeCount,
     };
   }
 }

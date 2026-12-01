@@ -24,9 +24,23 @@ const { IMAGE_STORAGE } = require('../src/modules/listings/storage/image-storage
 const { SEARCH_PROVIDER } = require('../src/modules/search/search-provider.interface');
 const { SearchSyncService } = require('../src/modules/search/search-sync.service');
 const { SearchSyncWorker } = require('../src/modules/search/search-sync.worker');
+const { WalletService } = require('../src/modules/wallet/wallet.service');
+const { OrdersService } = require('../src/modules/orders/orders.service');
+const {
+  PaymentProviderException,
+  PaymentRejectedException,
+} = require('../src/modules/payments/payments.errors');
+
+const bcrypt = require('bcrypt');
 
 const codes = new Map<string, string>();
 const sessions = new Map<string, Record<string, unknown>>();
+
+/** What the stand-in payment provider has done, and how it should behave next. */
+const transfers = new Map<string, number>();
+const refunds: string[] = [];
+let payoutMode: 'ok' | 'refuse' | 'lost' | 'sent-but-lost' = 'ok';
+let refundMode: 'ok' | 'refuse' | 'lost' = 'ok';
 
 const payments = {
   async createCheckoutSession(input: {
@@ -54,12 +68,24 @@ const payments = {
     return sessions.get(id);
   },
   async expireCheckoutSession() {},
-  async refundPaymentIntent() {},
+  async refundPaymentIntent(intent: string) {
+    if (refundMode === 'refuse') throw new PaymentRejectedException();
+    if (refundMode === 'lost') throw new PaymentProviderException();
+    refunds.push(intent);
+  },
   async createConnectOnboardingLink(input: { userId: string }) {
     return { stripeAccountId: `acct_${input.userId}`, onboardingUrl: 'https://connect.test' };
   },
-  async createPayout() {
-    return { id: 'po_test' };
+  async createPayout({ reference }: { reference: string }) {
+    if (payoutMode === 'refuse') throw new PaymentRejectedException();
+    if (payoutMode === 'lost') throw new PaymentProviderException();
+    // Like Stripe: the same reference never makes a second transfer.
+    transfers.set(reference, 1);
+    if (payoutMode === 'sent-but-lost') throw new PaymentProviderException();
+    return { id: `tr_${reference}` };
+  },
+  async findPayout(reference: string) {
+    return transfers.has(reference) ? { id: `tr_${reference}` } : null;
   },
   constructWebhookEvent() {
     throw new Error('not used');
@@ -100,6 +126,32 @@ describe('Repose API (end to end)', () => {
       token: res.body.data.accessToken as string,
       id: res.body.data.user.id as string,
     };
+  }
+
+  async function staffLogin(email: string, secret = password) {
+    const res = await api()
+      .post(url('/admin/auth/login'))
+      .send({ email, password: secret })
+      .expect(200);
+    return res.body.data.accessToken as string;
+  }
+
+  /** Puts an employee straight into the database and signs them in. */
+  async function makeStaff(prefix: string, roleName: string) {
+    const email = `${prefix}-${run}@staff.test`;
+    const role = await prisma.staffRole.findFirstOrThrow({
+      where: { name: roleName },
+    });
+    const staff = await prisma.staff.create({
+      data: {
+        email,
+        fullName: `${roleName} ${run}`,
+        roleId: role.id,
+        passwordHash: await bcrypt.hash(password, 4),
+        mustChangePassword: false,
+      },
+    });
+    return { id: staff.id as string, email, token: await staffLogin(email) };
   }
 
   async function createLiveListing(title: string) {
@@ -354,18 +406,10 @@ describe('Repose API (end to end)', () => {
 
   describe('problems and moderation', () => {
     beforeAll(async () => {
-      const admin = await signUp(`+97152${run}`, 'Sample Admin');
-      adminToken = admin.token;
-      await prisma.user.update({ where: { id: admin.id }, data: { role: 'ADMIN' } });
-      // The role is carried in the token, so sign in again.
-      const res = await api()
-        .post(url('/auth/login'))
-        .send({ identifier: `+97152${run}`, password })
-        .expect(200);
-      adminToken = res.body.data.accessToken;
+      adminToken = (await makeStaff('mod', 'Super Admin')).token;
     });
 
-    it('alerts the seller and the admins when a dispute is opened', async () => {
+    it('alerts the seller and shows staff the dispute', async () => {
       const second = await createLiveListing('E2E scarf');
       const address = await api().get(url('/addresses')).set(as(buyerToken)).expect(200);
       const order = await api()
@@ -386,11 +430,24 @@ describe('Repose API (end to end)', () => {
         .expect(201);
 
       expect((await notifications(sellerToken)).titles).toContain('Dispute opened');
-      expect((await notifications(adminToken)).titles).toContain('Dispute to review');
+      const dashboard = await api()
+        .get(url('/admin/dashboard'))
+        .set(as(adminToken))
+        .expect(200);
+      expect(dashboard.body.data.openDisputeCount).toBeGreaterThan(0);
     });
 
-    it('keeps the admin screens away from ordinary users', async () => {
-      await api().get(url('/admin/users')).set(as(buyerToken)).expect(403);
+    it('refuses buyers and sellers at every admin door', async () => {
+      for (const token of [buyerToken, sellerToken]) {
+        for (const path of ['/admin/me', '/admin/dashboard', '/admin/users', '/admin/staff']) {
+          await api().get(url(path)).set(as(token)).expect(401);
+        }
+      }
+      await api().get(url('/admin/users')).expect(401);
+      await api()
+        .post(url('/admin/auth/login'))
+        .send({ email: `nobody-${run}@staff.test`, password })
+        .expect(401);
     });
 
     it('removes a listing and tells its seller', async () => {
@@ -436,14 +493,468 @@ describe('Repose API (end to end)', () => {
       await api().get(url('/users/me')).set(as(buyerToken)).expect(401);
     });
 
-    it('will not let an admin suspend an admin account', async () => {
-      const me = await api().get(url('/users/me')).set(as(adminToken)).expect(200);
+  });
+
+  describe('money, disputes and staff roles', () => {
+    let buyer: string;
+    let buyerId: string;
+    let addressId: string;
+    let supportToken: string;
+    let supportId: string;
+    let staffAdmin: string;
+    let adminId: string;
+
+    const wallet = () =>
+      prisma.sellerWallet.findUniqueOrThrow({ where: { userId: sellerId } });
+    const balance = async () => Number((await wallet()).balanceAed);
+    const withdrawals = async () =>
+      prisma.walletTransaction.findMany({
+        where: { walletId: (await wallet()).id, type: 'WITHDRAWAL' },
+        orderBy: { createdAt: 'desc' },
+      });
+    const credits = (id: string) =>
+      prisma.walletTransaction.count({
+        where: { type: 'SALE_CREDIT', referenceOrderId: id },
+      });
+    const status = async (id: string) =>
+      (await prisma.order.findUniqueOrThrow({ where: { id } })).status;
+
+    async function logIn(phone: string) {
       const res = await api()
-        .patch(url(`/admin/users/${me.body.data.id}/status`))
-        .set(as(adminToken))
-        .send({ status: 'SUSPENDED' })
-        .expect(403);
-      expect(res.body.error.errorCode).toBe('ADMIN_USER_PROTECTED');
+        .post(url('/auth/login'))
+        .send({ identifier: phone, password })
+        .expect(200);
+      return res.body.data.accessToken as string;
+    }
+
+    async function paidOrder(title: string) {
+      const listing = await createLiveListing(title);
+      const order = await api()
+        .post(url('/orders'))
+        .set(as(buyer))
+        .send({ listingIds: [listing], addressId })
+        .expect(201);
+      const id = (order.body.data.orderId ?? order.body.data.id) as string;
+      const session = sessions.get(`cs_test_${id}`)!;
+      session.status = 'complete';
+      session.paymentStatus = 'paid';
+      await api().post(url(`/payments/orders/${id}/sync`)).set(as(buyer)).expect(200);
+      return { id, listing };
+    }
+
+    const ship = (id: string) =>
+      api()
+        .patch(url(`/orders/${id}/ship`))
+        .set(as(sellerToken))
+        .send({ courierName: 'Aramex', trackingNumber: 'E2E456' })
+        .expect(200);
+
+    const dispute = (id: string) =>
+      api()
+        .post(url(`/orders/${id}/dispute`))
+        .set(as(buyer))
+        .send({ reason: 'ITEM_DAMAGED' })
+        .expect(201);
+
+    const resolve = (id: string, resolution: string, token = staffAdmin) =>
+      api()
+        .post(url(`/admin/orders/${id}/resolve-dispute`))
+        .set(as(token))
+        .send({ resolution, note: 'Checked the photos.' });
+
+    beforeAll(async () => {
+      const created = await signUp(`+97154${run}`, 'Money Buyer');
+      buyer = created.token;
+      buyerId = created.id;
+      const address = await api()
+        .post(url('/addresses'))
+        .set(as(buyer))
+        .send({ line1: '2 Test Street', city: 'Dubai', emirate: 'Dubai' })
+        .expect(201);
+      addressId = address.body.data.id;
+
+      const admin = await makeStaff('head', 'Super Admin');
+      adminId = admin.id;
+      staffAdmin = admin.token;
+      const support = await makeStaff('help', 'Support');
+      supportId = support.id;
+      supportToken = support.token;
+    });
+
+    beforeEach(() => {
+      payoutMode = 'ok';
+      refundMode = 'ok';
+    });
+
+    describe('staff and shop stay apart', () => {
+      it('does not let a staff token or password into the shop', async () => {
+        await api().get(url('/users/me')).set(as(staffAdmin)).expect(401);
+        await api().get(url('/orders?role=buyer')).set(as(supportToken)).expect(401);
+        await api()
+          .post(url('/auth/login'))
+          .send({ identifier: `head-${run}@staff.test`, password })
+          .expect(401);
+      });
+
+      it('hides contact details from support, including in search', async () => {
+        const mine = await api()
+          .get(url('/admin/users?q=Money Buyer'))
+          .set(as(supportToken))
+          .expect(200);
+        const row = mine.body.data.find((u: { id: string }) => u.id === buyerId);
+        expect(row.phone).toContain('•');
+        const byPhone = await api()
+          .get(url(`/admin/users?q=97154${run}`))
+          .set(as(supportToken))
+          .expect(200);
+        expect(byPhone.body.data).toHaveLength(0);
+      });
+
+      it('shows buyers and sellers separately, with their records', async () => {
+        const sellers = await api()
+          .get(url('/admin/users?kind=SELLERS&limit=50'))
+          .set(as(staffAdmin))
+          .expect(200);
+        expect(sellers.body.meta.counts.ALL).toBeGreaterThan(0);
+        const detail = await api()
+          .get(url(`/admin/users/${sellerId}`))
+          .set(as(staffAdmin))
+          .expect(200);
+        expect(detail.body.data.listings.length).toBeGreaterThan(0);
+        expect(detail.body.data.wallet).not.toBeNull();
+        const limited = await api()
+          .get(url(`/admin/users/${sellerId}`))
+          .set(as(supportToken))
+          .expect(200);
+        expect(limited.body.data.wallet).toBeNull();
+      });
+
+      it('keeps money, bans, staff and roles away from support', async () => {
+        for (const path of [
+          '/admin/finance/summary?from=2026-01-01&to=2026-12-31',
+          '/admin/activity',
+          '/admin/staff',
+          '/admin/roles',
+        ]) {
+          await api().get(url(path)).set(as(supportToken)).expect(403);
+        }
+        await api()
+          .patch(url(`/admin/users/${buyerId}/status`))
+          .set(as(supportToken))
+          .send({ status: 'BANNED' })
+          .expect(403);
+        const dashboard = await api()
+          .get(url('/admin/dashboard'))
+          .set(as(supportToken))
+          .expect(200);
+        expect(dashboard.body.data.gmvAed).toBeNull();
+        expect(dashboard.body.data.salesByDay).toBeNull();
+      });
+    });
+
+    describe('staff accounts and roles', () => {
+      let roleId: string;
+      let hireId: string;
+      let hireToken: string;
+      const email = `hire-${run}@staff.test`;
+
+      const post = (path: string, body: object, token = staffAdmin) =>
+        api().post(url(path)).set(as(token)).send(body);
+      const patch = (path: string, body: object, token = staffAdmin) =>
+        api().patch(url(path)).set(as(token)).send(body);
+
+      it('creates a role from the permission list only', async () => {
+        await post('/admin/roles', {
+          name: `Bad ${run}`,
+          permissions: ['everything:do'],
+        }).expect(400);
+        const res = await post('/admin/roles', {
+          name: `Order desk ${run}`,
+          permissions: ['orders:view'],
+        }).expect(201);
+        roleId = res.body.data.id;
+        await post('/admin/roles', {
+          name: `order DESK ${run}`,
+          permissions: [],
+        }).expect(409);
+      });
+
+      it('makes a new employee change the temporary password first', async () => {
+        const created = await post('/admin/staff', {
+          email,
+          fullName: 'New Hire',
+          roleId,
+        }).expect(201);
+        hireId = created.body.data.id;
+        const temporary = created.body.data.temporaryPassword as string;
+        hireToken = await staffLogin(email, temporary);
+
+        const blocked = await api()
+          .get(url('/admin/orders'))
+          .set(as(hireToken))
+          .expect(403);
+        expect(blocked.body.error.errorCode).toBe('STAFF_PASSWORD_CHANGE_REQUIRED');
+
+        const changed = await post(
+          '/admin/auth/change-password',
+          { currentPassword: temporary, newPassword: 'fresh-pass-42' },
+          hireToken,
+        ).expect(200);
+        hireToken = changed.body.data.accessToken;
+        await api().get(url('/admin/orders')).set(as(hireToken)).expect(200);
+        await api().get(url('/admin/users')).set(as(hireToken)).expect(403);
+      });
+
+      it('applies a role change on the very next request', async () => {
+        await patch(`/admin/roles/${roleId}`, {
+          name: `Order desk ${run}`,
+          permissions: ['customers:view'],
+        }).expect(200);
+        await api().get(url('/admin/users')).set(as(hireToken)).expect(200);
+        await api().get(url('/admin/orders')).set(as(hireToken)).expect(403);
+      });
+
+      it('protects roles in use and the Super Admin role', async () => {
+        await api().delete(url(`/admin/roles/${roleId}`)).set(as(staffAdmin)).expect(409);
+        const system = await prisma.staffRole.findFirstOrThrow({ where: { isSystem: true } });
+        await patch(`/admin/roles/${system.id}`, {
+          name: 'Renamed',
+          permissions: [],
+        }).expect(409);
+      });
+
+      it('stops a Super Admin removing their own access', async () => {
+        await patch(`/admin/staff/${adminId}/status`, { status: 'DEACTIVATED' }).expect(409);
+        await patch(`/admin/staff/${adminId}`, { roleId }).expect(409);
+      });
+
+      it('signs out a deactivated employee at once', async () => {
+        await patch(`/admin/staff/${hireId}/status`, { status: 'DEACTIVATED' }).expect(200);
+        await api().get(url('/admin/me')).set(as(hireToken)).expect(401);
+        await api()
+          .post(url('/admin/auth/login'))
+          .send({ email, password: 'fresh-pass-42' })
+          .expect(403);
+      });
+
+      it('keeps the refresh cookie on the admin address only', async () => {
+        const res = await api()
+          .post(url('/admin/auth/login'))
+          .send({ email: `help-${run}@staff.test`, password })
+          .expect(200);
+        const cookie = String(res.headers['set-cookie']);
+        expect(cookie).toContain('repose_staff_rt=');
+        expect(cookie).toContain('Path=/api/v1/admin/auth');
+        expect(cookie).toContain('HttpOnly');
+        expect(res.body.data.refreshToken).toBeUndefined();
+        const refreshed = await api()
+          .post(url('/admin/auth/refresh'))
+          .set('Cookie', cookie.split(';')[0])
+          .expect(200);
+        expect(refreshed.body.data.staff.roleName).toBe('Support');
+      });
+    });
+
+    describe('withdrawals', () => {
+      beforeAll(async () => {
+        await prisma.sellerWallet.update({
+          where: { userId: sellerId },
+          data: { balanceAed: 100, onboardingComplete: true },
+        });
+      });
+
+      const withdraw = (amountAed: string) =>
+        api().post(url('/wallet/withdraw')).set(as(sellerToken)).send({ amountAed });
+
+      it('returns the money when the provider refuses', async () => {
+        payoutMode = 'refuse';
+        const res = await withdraw('40').expect(502);
+        expect(res.body.error.errorCode).toBe('PAYMENT_REJECTED');
+        expect(await balance()).toBe(100);
+        expect((await withdrawals())[0].status).toBe('FAILED');
+      });
+
+      it('holds an unconfirmed withdrawal, then sends it once', async () => {
+        payoutMode = 'lost';
+        const res = await withdraw('30').expect((r) => {
+          if (r.status >= 300) throw new Error(`status ${r.status}`);
+        });
+        expect(res.body.data.status).toBe('PENDING');
+        expect(await balance()).toBe(70);
+
+        payoutMode = 'ok';
+        const before = transfers.size;
+        await app.get(WalletService).reconcileWithdrawals(0);
+        await app.get(WalletService).reconcileWithdrawals(0);
+        expect(transfers.size).toBe(before + 1);
+        expect((await withdrawals())[0].status).toBe('COMPLETED');
+        expect(await balance()).toBe(70);
+      });
+
+      it('does not pay again when the money had already gone', async () => {
+        payoutMode = 'sent-but-lost';
+        await withdraw('20');
+        const before = transfers.size;
+        await app.get(WalletService).reconcileWithdrawals(0);
+        expect(transfers.size).toBe(before);
+        expect((await withdrawals())[0].status).toBe('COMPLETED');
+        expect(await balance()).toBe(50);
+      });
+    });
+
+    describe('crediting sellers', () => {
+      it('retries a failed credit and credits only once', async () => {
+        const { id } = await paidOrder('E2E retry bag');
+        await ship(id);
+        const failing = jest
+          .spyOn(WalletService.prototype, 'creditPending')
+          .mockRejectedValueOnce(new Error('database blip'));
+        const res = await api()
+          .patch(url(`/orders/${id}/confirm-receipt`))
+          .set(as(buyer))
+          .expect(200);
+        expect(res.body.data.status).toBe('DELIVERED');
+        expect(await credits(id)).toBe(0);
+        failing.mockRestore();
+
+        const orders = app.get(OrdersService);
+        await Promise.all([orders.cronReleaseDelivered(), orders.cronReleaseDelivered()]);
+        await orders.cronReleaseDelivered();
+        expect(await status(id)).toBe('RELEASED');
+        expect(await credits(id)).toBe(1);
+      });
+    });
+
+    describe('a payment refunded outside the app', () => {
+      it('is never paid out to the seller', async () => {
+        const { id } = await paidOrder('E2E outside refund bag');
+        await ship(id);
+        await prisma.payment.update({
+          where: { orderId: id },
+          data: { status: 'REFUNDED' },
+        });
+        await api()
+          .patch(url(`/orders/${id}/confirm-receipt`))
+          .set(as(buyer))
+          .expect(200);
+        await app.get(OrdersService).cronReleaseDelivered();
+        expect(await credits(id)).toBe(0);
+        expect(await status(id)).toBe('DELIVERED');
+      });
+    });
+
+    describe('disputes', () => {
+      it('is closed to support staff', async () => {
+        const { id } = await paidOrder('E2E locked bag');
+        await dispute(id);
+        await resolve(id, 'REFUND_BUYER', supportToken).expect(403);
+        expect(await status(id)).toBe('DISPUTED');
+      });
+
+      it('refunds the buyer, leaving a shipped item off sale', async () => {
+        const { id, listing } = await paidOrder('E2E refund bag');
+        await ship(id);
+        await dispute(id);
+        const before = refunds.length;
+        const res = await resolve(id, 'REFUND_BUYER').expect(200);
+        expect(res.body.data.status).toBe('REFUNDED');
+        expect(res.body.data.dispute.resolution).toBe('REFUND_BUYER');
+        expect(refunds.length).toBe(before + 1);
+        expect(await credits(id)).toBe(0);
+        const item = await prisma.listing.findUniqueOrThrow({ where: { id: listing } });
+        expect(item.status).toBe('SOLD');
+        await resolve(id, 'PAY_SELLER').expect(409);
+      });
+
+      it('pays the seller, once', async () => {
+        const { id } = await paidOrder('E2E pay bag');
+        await dispute(id);
+        const res = await resolve(id, 'PAY_SELLER').expect(200);
+        expect(res.body.data.status).toBe('RELEASED');
+        expect(res.body.data.sellerCreditedAed).toBe('90.00');
+        await resolve(id, 'PAY_SELLER').expect(409);
+        expect(await credits(id)).toBe(1);
+      });
+
+      it('keeps an unconfirmed refund from turning into a payment', async () => {
+        const { id } = await paidOrder('E2E unsure bag');
+        await dispute(id);
+        refundMode = 'lost';
+        await resolve(id, 'REFUND_BUYER').expect(502);
+        const other = await resolve(id, 'PAY_SELLER').expect(409);
+        expect(other.body.error.errorCode).toBe('DISPUTE_ALREADY_DECIDED');
+        expect(await credits(id)).toBe(0);
+        refundMode = 'ok';
+        await resolve(id, 'REFUND_BUYER').expect(200);
+      });
+
+      it('allows another decision after a refused refund', async () => {
+        const { id } = await paidOrder('E2E refused bag');
+        await dispute(id);
+        refundMode = 'refuse';
+        await resolve(id, 'REFUND_BUYER').expect(502);
+        await resolve(id, 'PAY_SELLER').expect(200);
+      });
+
+      it('never both refunds and pays when two decisions race', async () => {
+        const { id } = await paidOrder('E2E race bag');
+        await dispute(id);
+        const before = refunds.length;
+        const [a, b] = await Promise.all([
+          resolve(id, 'REFUND_BUYER'),
+          resolve(id, 'PAY_SELLER'),
+        ]);
+        expect([a.status, b.status].filter((s) => s === 200)).toHaveLength(1);
+        expect(refunds.length - before + (await credits(id))).toBe(1);
+      });
+    });
+
+    describe('reports and records', () => {
+      const today = new Date(Date.now() + 4 * 3_600_000).toISOString().slice(0, 10);
+
+      it('totals and exports sales', async () => {
+        const range = `from=${today}&to=${today}`;
+        const summary = await api()
+          .get(url(`/admin/finance/summary?${range}`))
+          .set(as(staffAdmin))
+          .expect(200);
+        expect(Number(summary.body.data.commissionEarnedAed)).toBeGreaterThan(0);
+        const file = await api()
+          .get(url(`/admin/finance/export?${range}`))
+          .set(as(staffAdmin))
+          .expect(200);
+        expect(file.body.data.csv).toContain('E2E pay bag');
+        await api()
+          .get(url('/admin/finance/summary?from=2026-12-31&to=2026-01-01'))
+          .set(as(staffAdmin))
+          .expect(422);
+      });
+
+      it('finds an order and shows its history', async () => {
+        const list = await api()
+          .get(url('/admin/orders?q=E2E pay bag'))
+          .set(as(supportToken))
+          .expect(200);
+        const detail = await api()
+          .get(url(`/admin/orders/${list.body.data[0].id}`))
+          .set(as(supportToken))
+          .expect(200);
+        expect(detail.body.data.buyer.phone).toContain('•');
+        expect(detail.body.data.delivery.line1).toBeNull();
+        expect(detail.body.data.commissionAed).toBeNull();
+        expect(detail.body.data.history.length).toBeGreaterThan(2);
+      });
+
+      it('records what staff did', async () => {
+        const res = await api()
+          .get(url('/admin/activity?limit=50'))
+          .set(as(staffAdmin))
+          .expect(200);
+        const actions = res.body.data.map((a: { action: string }) => a.action);
+        expect(actions).toEqual(
+          expect.arrayContaining(['dispute.resolve', 'staff.create', 'role.create', 'report.export']),
+        );
+      });
     });
   });
 });

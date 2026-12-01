@@ -259,6 +259,12 @@ model Order {
   shippedAt      DateTime?
   deliveredAt    DateTime?
   disputeReason  String?
+  // How an admin settled the dispute. Set before money moves, so a second,
+  // different decision can't run alongside the first.
+  disputeResolution     DisputeResolution?
+  disputeResolvedAt     DateTime?
+  disputeResolvedById   String?
+  disputeResolutionNote String?
   createdAt      DateTime    @default(now())
   updatedAt      DateTime    @updatedAt
 
@@ -368,9 +374,15 @@ model WalletTransaction {
   referenceOrderId String?
   note             String?
   availableAt      DateTime?
+  // Withdrawals start PENDING until the payment provider confirms them.
+  status           WalletTxStatus @default(COMPLETED)
+  // The provider's id for a withdrawal's transfer.
+  providerRef      String?
   createdAt        DateTime     @default(now())
 
   @@index([walletId, createdAt])
+  @@index([type, status])
+  @@index([referenceOrderId])
   @@map("wallet_transactions")
 }
 
@@ -472,4 +484,71 @@ model WebhookEvent {
   processedAt DateTime @default(now())
 
   @@map("webhook_events")
+}
+
+enum WalletTxStatus {
+  PENDING
+  COMPLETED
+  FAILED
+}
+
+enum DisputeResolution {
+  REFUND_BUYER
+  PAY_SELLER
+}
+
+/// What staff did in the admin panel, and when.
+model AdminActivity {
+  id         String   @id @default(uuid())
+  actorId    String
+  action     String
+  targetType String
+  targetId   String?
+  details    Json?
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([targetType, targetId])
+  @@map("admin_activities")
+}
+
+enum StaffStatus {
+  ACTIVE
+  DEACTIVATED
+}
+
+/// A set of admin permissions. The system role (Super Admin) holds all of them.
+model StaffRole {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  description String?
+  permissions String[] @default([])
+  isSystem    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  staff Staff[]
+
+  @@map("staff_roles")
+}
+
+/// A Repose employee. Entirely separate from User (buyers and sellers).
+model Staff {
+  id                 String      @id @default(uuid())
+  email              String      @unique
+  fullName           String
+  phone              String?
+  passwordHash       String
+  roleId             String
+  role               StaffRole   @relation(fields: [roleId], references: [id])
+  status             StaffStatus @default(ACTIVE)
+  mustChangePassword Boolean     @default(true)
+  lastLoginAt        DateTime?
+  createdById        String?
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
+
+  @@index([roleId])
+  @@index([status, createdAt])
+  @@map("staff")
 }

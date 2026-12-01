@@ -612,20 +612,36 @@ async function seedCategories() {
   }
 }
 
+/** The first Super Admin. Roles come from the staff migration. */
+async function seedSuperAdmin(fallbackHash: string) {
+  const email = (
+    process.env.SEED_ADMIN_EMAIL ?? 'admin@repose.ae'
+  ).toLowerCase();
+  const password = process.env.SEED_ADMIN_PASSWORD;
+  if (!password && process.env.NODE_ENV === 'production') {
+    throw new Error('Set SEED_ADMIN_PASSWORD before seeding production');
+  }
+  const role = await prisma.staffRole.findFirstOrThrow({
+    where: { isSystem: true },
+  });
+  await prisma.staff.upsert({
+    where: { email },
+    // An existing account keeps its password.
+    update: {},
+    create: {
+      email,
+      fullName: 'Repose Super Admin',
+      roleId: role.id,
+      passwordHash: password ? await bcrypt.hash(password, 12) : fallbackHash,
+      mustChangePassword: !password,
+    },
+  });
+}
+
 async function seedUsers(passwordHash: string) {
   console.log('Users…');
 
-  const adminEmail = process.env.SEED_ADMIN_EMAIL ?? 'admin@repose.ae';
-  const adminPassword = process.env.SEED_ADMIN_PASSWORD
-    ? await bcrypt.hash(process.env.SEED_ADMIN_PASSWORD, 12)
-    : passwordHash;
-
   console.log('Uploading avatars…');
-  const adminAvatar = await uploadAsset(
-    AVATAR_FOLDERS.admin,
-    'avatar-admin',
-    'avatars',
-  );
   const amaraAvatar = await uploadAsset(
     AVATAR_FOLDERS.amara,
     'avatar-amara',
@@ -657,18 +673,7 @@ async function seedUsers(passwordHash: string) {
     'avatars',
   );
 
-  const admin = await prisma.user.create({
-    data: {
-      email: adminEmail,
-      fullName: 'Repose Admin',
-      username: 'repose.admin',
-      role: 'ADMIN',
-      status: 'ACTIVE',
-      isEmailVerified: true,
-      passwordHash: adminPassword,
-      avatarUrl: adminAvatar,
-    },
-  });
+  await seedSuperAdmin(passwordHash);
 
   const amara = await prisma.user.create({
     data: {
@@ -782,7 +787,7 @@ async function seedUsers(passwordHash: string) {
     },
   });
 
-  return { admin, amara, noura, khalid, sara, suspended, banned };
+  return { amara, noura, khalid, sara, suspended, banned };
 }
 
 async function seedAddresses(users: {

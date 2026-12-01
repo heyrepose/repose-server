@@ -16,8 +16,17 @@ import {
 import {
   PaymentNotConfiguredException,
   PaymentProviderException,
+  PaymentRejectedException,
   PaymentWebhookInvalidException,
 } from './payments.errors';
+
+/** Stripe error types that mean the request was not carried out. */
+const REFUSED = new Set([
+  'StripeInvalidRequestError',
+  'StripeCardError',
+  'StripeAuthenticationError',
+  'StripePermissionError',
+]);
 
 /**
  * Stripe is the only provider and there is no mock: with no STRIPE_SECRET_KEY every
@@ -53,6 +62,19 @@ export class StripePaymentProvider implements PaymentProvider {
   private fail(action: string, err: unknown): never {
     this.logger.error(`Stripe ${action} failed: ${(err as Error).message}`);
     throw new PaymentProviderException();
+  }
+
+  /**
+   * For calls that move money: a request Stripe turned down is reported
+   * differently from one whose outcome we can't know (timeouts, Stripe errors).
+   */
+  private failTransfer(action: string, err: unknown): never {
+    const type = (err as { type?: string }).type;
+    if (type && REFUSED.has(type)) {
+      this.logger.error(`Stripe ${action} refused: ${(err as Error).message}`);
+      throw new PaymentRejectedException();
+    }
+    return this.fail(action, err);
   }
 
   async createCheckoutSession(
@@ -124,7 +146,7 @@ export class StripePaymentProvider implements PaymentProvider {
     try {
       await stripe.refunds.create({ payment_intent: paymentIntentId }, { idempotencyKey });
     } catch (err) {
-      this.fail('refunds.create', err);
+      this.failTransfer('refunds.create', err);
     }
   }
 
@@ -160,14 +182,31 @@ export class StripePaymentProvider implements PaymentProvider {
     const stripe = this.client();
     try {
       // Transfer platform → connected account; the seller withdraws via Stripe Express.
-      const transfer = await stripe.transfers.create({
-        amount: toFils(input.amountAed),
-        currency: 'aed',
-        destination: input.stripeAccountId,
-      });
+      const transfer = await stripe.transfers.create(
+        {
+          amount: toFils(input.amountAed),
+          currency: 'aed',
+          destination: input.stripeAccountId,
+          transfer_group: input.reference,
+        },
+        { idempotencyKey: input.reference },
+      );
       return { id: transfer.id };
     } catch (err) {
-      return this.fail('transfers.create', err);
+      return this.failTransfer('transfers.create', err);
+    }
+  }
+
+  async findPayout(reference: string): Promise<{ id: string } | null> {
+    const stripe = this.client();
+    try {
+      const found = await stripe.transfers.list({
+        transfer_group: reference,
+        limit: 1,
+      });
+      return found.data[0] ? { id: found.data[0].id } : null;
+    } catch (err) {
+      return this.fail('transfers.list', err);
     }
   }
 

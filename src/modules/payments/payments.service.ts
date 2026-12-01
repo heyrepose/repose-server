@@ -232,6 +232,14 @@ export class PaymentsService {
     return this.provider.createPayout(input);
   }
 
+  findPayout(reference: string) {
+    return this.provider.findPayout(reference);
+  }
+
+  refund(paymentIntentId: string, idempotencyKey: string) {
+    return this.provider.refundPaymentIntent(paymentIntentId, idempotencyKey);
+  }
+
   // ───────────────────────────── Webhook ─────────────────────────────
 
   async handleWebhook(
@@ -495,7 +503,8 @@ export class PaymentsService {
             where: { id: item.sellerId, itemsSoldCount: { gt: 0 } },
             data: { itemsSoldCount: { decrement: 1 } },
           });
-          // Restore closet inventory when a sale is refunded.
+          // Restore closet inventory, unless the item already left the seller.
+          if (payment.order.shippedAt) continue;
           const restored = await this.prisma.listing.updateMany({
             where: { id: item.listingId, status: ListingStatus.SOLD },
             data: { status: ListingStatus.ACTIVE, soldAt: null },
