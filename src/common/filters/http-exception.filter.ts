@@ -48,13 +48,12 @@ export class HttpExceptionFilter implements ExceptionFilter {
         }
       }
       if (errorCode === 'INTERNAL_ERROR') errorCode = fallbackCode(statusCode);
-    } else if (exception instanceof Error) {
-      message = exception.message;
     }
 
     if (statusCode >= 500) {
       this.logger.error(
-        `${statusCode} ${errorCode} — ${message}`,
+        // The log keeps the real reason; the response says only "Internal server error".
+        `${statusCode} ${errorCode} — ${exception instanceof Error ? exception.message : message}`,
         exception instanceof Error ? exception.stack : undefined,
       );
     } else if (

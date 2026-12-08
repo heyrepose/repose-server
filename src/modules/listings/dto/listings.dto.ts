@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { ListingCondition } from '@prisma/client';
+import { ListingCondition, ListingStatus } from '@prisma/client';
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
@@ -11,12 +11,17 @@ import {
   IsOptional,
   IsString,
   IsUrl,
+  Matches,
   IsUUID,
   Max,
   MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
+
+/** Fits Decimal(10,2); rules out "NaN", "Infinity", exponents and extra decimals. */
+const PRICE = /^\d{1,7}(\.\d{1,2})?$/;
+const PRICE_MESSAGE = 'priceAed must be an amount in AED with up to 2 decimals';
 
 export class CreateListingDto {
   @ApiProperty()
@@ -62,6 +67,7 @@ export class UpdateListingDto {
   @ApiPropertyOptional({ example: '149.50', description: 'Decimal string AED' })
   @IsOptional()
   @IsString()
+  @Matches(PRICE, { message: PRICE_MESSAGE })
   priceAed?: string;
 }
 
@@ -72,6 +78,7 @@ export class PublishListingDto {
 
   @ApiProperty({ example: '149.50', description: 'Decimal string AED' })
   @IsString()
+  @Matches(PRICE, { message: PRICE_MESSAGE })
   priceAed!: string;
 }
 
@@ -104,9 +111,9 @@ export class ReportListingDto {
 }
 
 export class ListSellerListingsDto {
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ enum: ListingStatus })
   @IsOptional()
-  @IsString()
+  @IsEnum(ListingStatus)
   status?: string;
 
   @ApiPropertyOptional()

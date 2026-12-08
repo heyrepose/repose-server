@@ -1,3 +1,4 @@
+import { Throttle } from '@nestjs/throttler';
 import {
   Body,
   Controller,
@@ -33,6 +34,7 @@ export class ListingsController {
   constructor(private readonly listings: ListingsService) {}
 
   @ApiBearerAuth()
+  @Throttle({ default: { limit: 30, ttl: 3_600_000 } })
   @Post()
   async create(
     @CurrentUser('id') userId: string,
@@ -144,6 +146,7 @@ export class ListingsController {
   }
 
   @ApiBearerAuth()
+  @Throttle({ default: { limit: 10, ttl: 3_600_000 } })
   @Post(':id/report')
   @HttpCode(200)
   report(

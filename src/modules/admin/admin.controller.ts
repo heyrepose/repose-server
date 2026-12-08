@@ -97,6 +97,12 @@ export class AdminController {
   }
 
   @Permission('listings:moderate')
+  @Get('reports/count')
+  countReports() {
+    return this.admin.countReportsForReview();
+  }
+
+  @Permission('listings:moderate')
   @Patch('listings/:id/moderate')
   moderateListing(
     @CurrentUser('id') actorId: string,

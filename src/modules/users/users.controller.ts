@@ -74,6 +74,7 @@ export class UsersController {
       apiKey: signed.apiKey,
       folder: signed.folder,
       publicId: signed.publicId,
+      allowedFormats: signed.allowedFormats,
     };
   }
 

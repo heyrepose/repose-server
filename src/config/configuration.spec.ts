@@ -50,6 +50,7 @@ describe('validateEnv', () => {
             STRIPE_SECRET_KEY: 'sk_live_abc',
             STRIPE_WEBHOOK_SECRET: 'whsec_x',
             JWT_ACCESS_SECRET: 'x'.repeat(48),
+            MEILISEARCH_API_KEY: 'search-key',
           }),
         ).toThrow(/LIVE key/);
       },
@@ -63,12 +64,18 @@ describe('validateEnv', () => {
           STRIPE_SECRET_KEY: 'sk_live_abc',
           STRIPE_WEBHOOK_SECRET: 'whsec_x',
           JWT_ACCESS_SECRET: 'x'.repeat(48),
+          MEILISEARCH_API_KEY: 'search-key',
         }),
       ).not.toThrow();
     });
 
     it.each(['production', 'staging'])('requires both keys in %s (no mock mode)', (NODE_ENV) => {
-      const env = { ...base, NODE_ENV, JWT_ACCESS_SECRET: 'x'.repeat(48) };
+      const env = {
+        ...base,
+        NODE_ENV,
+        JWT_ACCESS_SECRET: 'x'.repeat(48),
+        MEILISEARCH_API_KEY: 'search-key',
+      };
       expect(() => validateEnv(env)).toThrow(/STRIPE_SECRET_KEY/);
       expect(() => validateEnv({ ...env, STRIPE_SECRET_KEY: 'sk_test_abc' })).toThrow(
         /STRIPE_WEBHOOK_SECRET/,
@@ -85,6 +92,7 @@ describe('validateEnv', () => {
       NODE_ENV: 'production',
       STRIPE_SECRET_KEY: 'sk_live_abc',
       STRIPE_WEBHOOK_SECRET: 'whsec_x',
+      MEILISEARCH_API_KEY: 'search-key',
     };
     const strong = 'x'.repeat(48);
 
@@ -125,6 +133,12 @@ describe('validateEnv', () => {
           STRIPE_WEBHOOK_SECRET: 'whsec_x',
         }),
       ).toThrow(/JWT_ACCESS_SECRET/);
+    });
+
+    it('refuses the default search key', () => {
+      expect(() =>
+        validateEnv({ ...prod, JWT_ACCESS_SECRET: strong, MEILISEARCH_API_KEY: '' }),
+      ).toThrow(/MEILISEARCH_API_KEY/);
     });
 
     it('does not apply in development', () => {

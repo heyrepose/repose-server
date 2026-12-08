@@ -96,7 +96,12 @@ describe('PaymentsService', () => {
       refundPaymentIntent: jest.fn().mockResolvedValue(undefined),
       constructWebhookEvent: jest.fn(),
     };
-    stateMachine = { transition: jest.fn().mockResolvedValue(undefined) };
+    // Like the real one, runs the extra writes as part of the transition.
+    stateMachine = {
+      transition: jest.fn(async (...args: unknown[]) => {
+        await (args[5] as ((tx: unknown) => Promise<void>) | undefined)?.(prisma);
+      }),
+    };
     notifications = { dispatch: jest.fn().mockResolvedValue(undefined) };
     wallet = { markOnboardingComplete: jest.fn().mockResolvedValue(undefined) };
     events = { emit: jest.fn() };
@@ -286,6 +291,8 @@ describe('PaymentsService', () => {
         OrderStatus.PAID_HELD,
         null,
         'Payment captured',
+        undefined,
+        expect.any(Function),
       );
     });
   });
@@ -305,6 +312,8 @@ describe('PaymentsService', () => {
         OrderStatus.PAID_HELD,
         null,
         'Payment captured',
+        undefined,
+        expect.any(Function),
       );
       expect(prisma.listing.updateMany).toHaveBeenCalledWith({
         where: { id: 'l1', status: ListingStatus.ACTIVE },
@@ -337,6 +346,8 @@ describe('PaymentsService', () => {
         OrderStatus.PAID_HELD,
         null,
         'Payment captured',
+        undefined,
+        expect.any(Function),
       );
     });
 
@@ -350,9 +361,10 @@ describe('PaymentsService', () => {
     it('is idempotent: when another caller already claimed the payment, no side effects run', async () => {
       prisma.payment.updateMany.mockResolvedValue({ count: 0 });
       await deliver('checkout.session.completed', rawSession());
-      expect(stateMachine.transition).not.toHaveBeenCalled();
+      expect(prisma.listing.updateMany).not.toHaveBeenCalled();
       expect(notifications.dispatch).not.toHaveBeenCalled();
       expect(prisma.user.update).not.toHaveBeenCalled();
+      expect(provider.refundPaymentIntent).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -384,6 +396,8 @@ describe('PaymentsService', () => {
         }),
       );
       prisma.order.findUnique.mockResolvedValue({ id: 'order-1', status: OrderStatus.PENDING_PAYMENT });
+      // The claim on the listing is what decides, even if both buyers pay at once.
+      prisma.listing.updateMany.mockResolvedValue({ count: 0 });
 
       await deliver('checkout.session.completed', rawSession());
 
@@ -398,14 +412,7 @@ describe('PaymentsService', () => {
         null,
         expect.stringContaining('refunded'),
       );
-      // never marks the contested listing sold again / pays the seller
-      expect(stateMachine.transition).not.toHaveBeenCalledWith(
-        'order-1',
-        OrderStatus.PAID_HELD,
-        expect.anything(),
-        expect.anything(),
-      );
-      expect(prisma.listing.updateMany).not.toHaveBeenCalled();
+      // never counts a sale for the buyer who lost
       expect(prisma.user.update).not.toHaveBeenCalled();
       expect(notifications.dispatch).toHaveBeenCalledWith(
         expect.objectContaining({ userId: 'buyer-1', title: 'Payment refunded' }),
@@ -534,6 +541,12 @@ describe('PaymentsService', () => {
       expect(stateMachine.transition).not.toHaveBeenCalled();
     });
 
+    it('leaves the order alone for a partial refund', async () => {
+      await deliver('charge.refunded', { payment_intent: 'pi_1', refunded: false });
+      expect(prisma.payment.update).not.toHaveBeenCalled();
+      expect(stateMachine.transition).not.toHaveBeenCalled();
+    });
+
     it('refunds a paid order: transitions it and restores the listing', async () => {
       prisma.payment.findFirst.mockResolvedValue(
         makePayment({ providerIntentId: 'pi_1', order: { status: OrderStatus.PAID_HELD } }),
@@ -581,6 +594,8 @@ describe('PaymentsService', () => {
         OrderStatus.PAID_HELD,
         null,
         'Payment captured',
+        undefined,
+        expect.any(Function),
       );
       expect(res).toEqual({
         orderId: 'order-1',

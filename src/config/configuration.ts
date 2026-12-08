@@ -125,6 +125,13 @@ const envSchema = envObject.superRefine((env, ctx) => {
       message: "JWT_ACCESS_PRIVATE_KEY and JWT_ACCESS_PUBLIC_KEY must be set together",
     });
   }
+  if (env.MEILISEARCH_API_KEY === "dev-master-key") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["MEILISEARCH_API_KEY"],
+      message: "must be set to a unique key in staging/production",
+    });
+  }
   if (!hasPrivate) {
     const secret = env.JWT_ACCESS_SECRET;
     if (secret === DEV_ACCESS_SECRET || secret.trim().length < 32) {

@@ -32,7 +32,11 @@ export class UpdateProfileDto {
 
   @ApiPropertyOptional({ description: 'https URL only' })
   @IsOptional()
-  @IsUrl({ protocols: ['https'], require_protocol: true })
+  @IsUrl({
+    protocols: ['https'],
+    require_protocol: true,
+    host_whitelist: ['res.cloudinary.com', 'lh3.googleusercontent.com'],
+  })
   @MaxLength(500)
   avatarUrl?: string;
 

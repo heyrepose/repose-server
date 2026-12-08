@@ -27,15 +27,17 @@ import {
 } from './admin.errors';
 import {
   AdminListingsQueryDto,
+  AdminModerationStatus,
   AdminReportsQueryDto,
   AdminUsersQueryDto,
   ModerateListingDto,
   UpdateCategoryAdminDto,
   UpdateUserStatusDto,
 } from './dto/admin.dto';
+import { REPORTS_FOR_REVIEW } from '../listings/listing-reports.constants';
 
 interface ReportCursor {
-  updatedAt: string;
+  count: number;
   id: string;
 }
 
@@ -50,7 +52,7 @@ function decodeReportCursor(raw?: string): ReportCursor | null {
       Buffer.from(raw, 'base64url').toString('utf8'),
     ) as ReportCursor;
     if (
-      typeof parsed?.updatedAt === 'string' &&
+      typeof parsed?.count === 'number' &&
       typeof parsed?.id === 'string'
     ) {
       return parsed;
@@ -303,59 +305,96 @@ export class AdminService {
     };
   }
 
+  /** Reported listings, most reported first. */
   async listReports(query: AdminReportsQueryDto) {
     const limit = Math.min(query.limit ?? 20, 50);
     const cursor = decodeReportCursor(query.cursor);
 
-    const where: Prisma.ListingWhereInput = {
-      status: ListingStatus.FLAGGED,
-      ...(cursor
-        ? {
-            OR: [
-              { updatedAt: { lt: new Date(cursor.updatedAt) } },
-              {
-                updatedAt: new Date(cursor.updatedAt),
-                id: { lt: cursor.id },
-              },
-            ],
-          }
-        : {}),
-    };
-
     const rows = await this.prisma.listing.findMany({
-      where,
-      orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+      where: {
+        AND: [
+          {
+            OR: [
+              { status: ListingStatus.ACTIVE, openReportCount: { gt: 0 } },
+              // Hidden pending a decision (by staff, or by an earlier rule).
+              { status: ListingStatus.FLAGGED },
+            ],
+          },
+          cursor
+            ? {
+                OR: [
+                  { openReportCount: { lt: cursor.count } },
+                  { openReportCount: cursor.count, id: { lt: cursor.id } },
+                ],
+              }
+            : {},
+        ],
+      },
+      include: {
+        reports: {
+          where: { resolvedAt: null },
+          orderBy: { createdAt: 'desc' },
+          take: 5,
+          select: { reason: true },
+        },
+      },
+      orderBy: [{ openReportCount: 'desc' }, { id: 'desc' }],
       take: limit + 1,
     });
 
     const page = rows.slice(0, limit);
-    const next = rows.length > limit ? rows[limit - 1] : null;
+    const last = rows.length > limit ? page[page.length - 1] : null;
 
     return {
       data: page.map((listing) => {
         const attrs = asAttrs(listing.attributes);
-        const flagReason =
-          typeof attrs.flagReason === 'string' ? attrs.flagReason : null;
+        const reasons = listing.reports.map((r) => r.reason);
+        if (!reasons.length && typeof attrs.flagReason === 'string') {
+          reasons.push(attrs.flagReason);
+        }
         const reportedAt =
-          typeof attrs.flaggedAt === 'string'
+          listing.lastReportedAt?.toISOString() ??
+          (typeof attrs.flaggedAt === 'string'
             ? attrs.flaggedAt
-            : listing.updatedAt.toISOString();
+            : listing.updatedAt.toISOString());
         return {
           listingId: listing.id,
           title: listing.title,
-          flagReason,
+          status: listing.status,
+          reportCount: listing.openReportCount,
+          needsReview:
+            listing.status === ListingStatus.FLAGGED ||
+            listing.openReportCount >= REPORTS_FOR_REVIEW,
+          flagReason: reasons[0] ?? null,
+          reasons,
           reportedAt,
         };
       }),
       meta: {
-        nextCursor: next
-          ? encodeReportCursor({
-              updatedAt: next.updatedAt.toISOString(),
-              id: next.id,
-            })
+        nextCursor: last
+          ? encodeReportCursor({ count: last.openReportCount, id: last.id })
           : null,
       },
     };
+  }
+
+  /** How many listings are waiting for the team, for the admin panel alert. */
+  async countReportsForReview() {
+    return { needsReview: await this.countNeedingReview() };
+  }
+
+  private countNeedingReview(): Promise<number> {
+    return this.prisma.listing.count({
+      where: {
+        OR: [
+          {
+            status: ListingStatus.ACTIVE,
+            openReportCount: { gte: REPORTS_FOR_REVIEW },
+          },
+          { status: ListingStatus.FLAGGED },
+        ],
+      },
+    });
   }
 
   async moderateListing(
@@ -384,11 +423,21 @@ export class AdminService {
     attrs.moderatedAt = new Date().toISOString();
     if (dto.note) attrs.moderationNote = dto.note;
 
+    // Keeping or removing a listing is the decision on its open reports.
+    const decided = dto.status !== AdminModerationStatus.FLAGGED;
+    if (decided) {
+      await this.prisma.listingReport.updateMany({
+        where: { listingId, resolvedAt: null },
+        data: { resolvedAt: new Date() },
+      });
+    }
+
     const updated = await this.prisma.listing.update({
       where: { id: listingId },
       data: {
         status: dto.status as ListingStatus,
         attributes: attrs as Prisma.InputJsonValue,
+        ...(decided ? { openReportCount: 0 } : {}),
       },
       include: {
         images: { orderBy: { sortOrder: 'asc' } },
@@ -601,7 +650,7 @@ export class AdminService {
         where: { status: { in: gmvStatuses } },
         _sum: { totalAed: true },
       }),
-      this.prisma.listing.count({ where: { status: ListingStatus.FLAGGED } }),
+      this.countNeedingReview(),
       this.prisma.order.count({ where: { status: OrderStatus.DISPUTED } }),
     ]);
 

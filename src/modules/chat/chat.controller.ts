@@ -1,3 +1,4 @@
+import { Throttle } from '@nestjs/throttler';
 import {
   Body,
   Controller,
@@ -40,6 +41,7 @@ export class ChatController {
     return this.chat.listConversations(userId, query);
   }
 
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @Post()
   @HttpCode(201)
   create(
@@ -58,6 +60,7 @@ export class ChatController {
     return this.chat.listMessages(userId, id, query);
   }
 
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @Post(':id/messages')
   @HttpCode(201)
   async sendMessage(
@@ -71,11 +74,7 @@ export class ChatController {
       dto,
     );
 
-    this.gateway.server
-      ?.to(`conversation:${id}`)
-      .emit('message:new', message);
-    this.gateway.emitToUser(recipientId, 'message:new', message);
-    this.gateway.emitToUser(userId, 'message:new', message);
+    this.gateway.emitMessage(message, [recipientId, userId]);
 
     if (!this.gateway.isUserOnline(recipientId)) {
       await this.chat.notifyOfflineRecipient(recipientId, senderName, id);

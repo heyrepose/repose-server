@@ -7,6 +7,8 @@ export interface SignedUpload {
   timestamp: number;
   signature: string;
   folder: string;
+  /** Must be sent back with the upload: it is part of the signature. */
+  allowedFormats: string;
   publicId: string;
   uploadUrl: string;
 }

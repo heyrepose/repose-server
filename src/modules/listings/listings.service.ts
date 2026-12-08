@@ -51,6 +51,15 @@ const OPEN_ORDER_STATUSES = [
   'DISPUTED',
 ] as const;
 
+function attributesOf(listing: {
+  attributes: Prisma.JsonValue;
+}): Record<string, unknown> {
+  const value = listing.attributes;
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
 @Injectable()
 export class ListingsService {
   private readonly logger = new Logger(ListingsService.name);
@@ -95,11 +104,19 @@ export class ListingsService {
       cloudName: signed.cloudName,
       folder: signed.folder,
       publicId: signed.publicId,
+      allowedFormats: signed.allowedFormats,
     };
   }
 
   async confirmPhotos(sellerId: string, listingId: string, dto: ConfirmPhotosDto) {
-    await this.requireOwned(sellerId, listingId);
+    const owned = await this.requireOwned(sellerId, listingId);
+    // Photos of a sold or reported item are evidence: they stay as they were.
+    if (
+      owned.status !== ListingStatus.DRAFT &&
+      owned.status !== ListingStatus.ACTIVE
+    ) {
+      throw new ListingNotEditableException();
+    }
     // Replace semantics: the posted set becomes the full photo list (max 5).
     if (dto.images.length > MAX_PHOTOS) {
       throw new ListingTooManyPhotosException();
@@ -114,14 +131,14 @@ export class ListingsService {
       }
     }
 
-    await this.prisma.listingImage.deleteMany({ where: { listingId } });
-    const created = await this.prisma.$transaction(
-      dto.images.map((img) =>
+    const [, ...created] = await this.prisma.$transaction([
+      this.prisma.listingImage.deleteMany({ where: { listingId } }),
+      ...dto.images.map((img) =>
         this.prisma.listingImage.create({
           data: { listingId, url: img.url, sortOrder: img.sortOrder },
         }),
       ),
-    );
+    ]);
 
     const listing = await this.prisma.listing.findUnique({ where: { id: listingId } });
     if (listing?.status === ListingStatus.ACTIVE) {
@@ -221,6 +238,14 @@ export class ListingsService {
       throw new ListingNotRelistableException();
     }
 
+    // A takedown by our team cannot be undone by making a copy.
+    if (
+      source.status === ListingStatus.REMOVED &&
+      typeof attributesOf(source).moderatedAt === 'string'
+    ) {
+      throw new ListingNotRelistableException();
+    }
+
     const images = await this.prisma.listingImage.findMany({
       where: { listingId },
       orderBy: { sortOrder: 'asc' },
@@ -258,6 +283,13 @@ export class ListingsService {
 
   async publish(sellerId: string, listingId: string, dto: PublishListingDto) {
     const listing = await this.requireOwned(sellerId, listingId);
+    // Reported, removed and sold listings must never come back this way.
+    if (
+      listing.status !== ListingStatus.DRAFT &&
+      listing.status !== ListingStatus.ACTIVE
+    ) {
+      throw new ListingNotEditableException();
+    }
     const images = await this.prisma.listingImage.count({ where: { listingId } });
     if (images < 1) throw new ListingMissingPhotosException();
     if (!listing.categoryId) throw new ListingMissingCategoryException();
@@ -344,7 +376,12 @@ export class ListingsService {
   }
 
   async remove(sellerId: string, listingId: string): Promise<void> {
-    await this.requireOwned(sellerId, listingId);
+    const listing = await this.requireOwned(sellerId, listingId);
+    if (listing.status === ListingStatus.REMOVED) return;
+    // Deleting a reported listing would end the review before it happens.
+    if (listing.status === ListingStatus.FLAGGED) {
+      throw new ListingNotEditableException();
+    }
     const open = await this.prisma.orderItem.findFirst({
       where: {
         listingId,
@@ -355,7 +392,14 @@ export class ListingsService {
 
     await this.prisma.listing.update({
       where: { id: listingId },
-      data: { status: ListingStatus.REMOVED },
+      data: {
+        status: ListingStatus.REMOVED,
+        // `moderatedAt` on a removed listing means our team removed it.
+        attributes: {
+          ...attributesOf(listing),
+          moderatedAt: undefined,
+        } as Prisma.InputJsonValue,
+      },
     });
     this.events.emit(ListingEvents.Removed, { listingId });
   }
@@ -428,30 +472,26 @@ export class ListingsService {
       throw new ListingNotReportableException();
     }
 
-    const attrs =
-      listing.attributes &&
-      typeof listing.attributes === 'object' &&
-      !Array.isArray(listing.attributes)
-        ? { ...(listing.attributes as Record<string, unknown>) }
-        : {};
-
-    attrs.flagReason = dto.reason;
-    attrs.flaggedAt = new Date().toISOString();
-    attrs.flaggedBy = userId;
-
-    const updated = await this.prisma.listing.update({
-      where: { id: listingId },
-      data: {
-        status: ListingStatus.FLAGGED,
-        attributes: attrs as Prisma.InputJsonValue,
-      },
+    // One report per person: repeating it changes nothing. The listing stays
+    // as it is until staff decide.
+    await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.listingReport.createMany({
+        data: [{ listingId, reporterId: userId, reason: dto.reason }],
+        skipDuplicates: true,
+      });
+      if (!count) return;
+      await tx.listing.update({
+        where: { id: listingId },
+        data: {
+          openReportCount: { increment: 1 },
+          lastReportedAt: new Date(),
+        },
+      });
     });
 
-    this.events.emit(ListingEvents.Removed, { listingId });
-
     return {
-      id: updated.id,
-      status: updated.status,
+      id: listing.id,
+      status: listing.status,
       flagReason: dto.reason,
     };
   }

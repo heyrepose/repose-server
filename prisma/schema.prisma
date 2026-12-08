@@ -46,6 +46,7 @@ model User {
 
   addresses             Address[]
   listings              Listing[]
+  listingReports        ListingReport[]
   ordersAsBuyer         Order[]        @relation("BuyerOrders")
   wallet                SellerWallet?
   savedListings         SavedListing[]
@@ -156,7 +157,11 @@ model Listing {
   updatedAt    DateTime         @updatedAt
   publishedAt  DateTime?
   soldAt       DateTime?
+  /// Reports staff have not decided on yet.
+  openReportCount Int       @default(0)
+  lastReportedAt  DateTime?
 
+  reports       ListingReport[]
   images        ListingImage[]
   orderItems    OrderItem[]
   savedBy       SavedListing[]
@@ -167,7 +172,23 @@ model Listing {
   @@index([sellerId, status])
   @@index([status, publishedAt])
   @@index([status, isFeatured])
+  @@index([status, openReportCount])
   @@map("listings")
+}
+
+/// One person's report of a listing. Never hides the listing by itself.
+model ListingReport {
+  id         String    @id @default(uuid())
+  listingId  String
+  listing    Listing   @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  reporterId String
+  reporter   User      @relation(fields: [reporterId], references: [id], onDelete: Cascade)
+  reason     String
+  createdAt  DateTime  @default(now())
+  resolvedAt DateTime?
+
+  @@unique([listingId, reporterId])
+  @@map("listing_reports")
 }
 
 enum ListingCondition {

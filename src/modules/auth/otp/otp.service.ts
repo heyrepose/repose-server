@@ -14,6 +14,8 @@ import {
 } from '../auth.errors';
 import { OTP_DELIVERY, OtpDeliveryProvider } from './otp-delivery.interface';
 
+const MAX_CODES_PER_DAY = 10;
+
 @Injectable()
 export class OtpService {
   constructor(
@@ -29,6 +31,12 @@ export class OtpService {
     const existing = await this.redis.get(rlKey);
     if (existing) throw new OtpRateLimitedException();
     await this.redis.set(rlKey, '1', 60);
+
+    // Whatever the IP: stops slow guessing and running up an SMS bill on one number.
+    const dayKey = `otp:day:${phone}`;
+    const today = await this.redis.incr(dayKey);
+    if (today === 1) await this.redis.expire(dayKey, 24 * 60 * 60);
+    if (today > MAX_CODES_PER_DAY) throw new OtpRateLimitedException();
 
     const ttl = this.config.get('OTP_TTL_SECONDS', { infer: true });
     const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
@@ -58,20 +66,19 @@ export class OtpService {
     if (otp.expiresAt.getTime() < Date.now()) throw new OtpExpiredException();
 
     const maxAttempts = this.config.get('OTP_MAX_ATTEMPTS', { infer: true });
-    if (otp.attempts >= maxAttempts) throw new OtpTooManyAttemptsException();
+    // Count the try before checking it, so parallel guesses cannot share one.
+    const counted = await this.prisma.otpVerification.updateMany({
+      where: { id: otp.id, consumedAt: null, attempts: { lt: maxAttempts } },
+      data: { attempts: { increment: 1 } },
+    });
+    if (counted.count === 0) throw new OtpTooManyAttemptsException();
 
-    const matches = await bcrypt.compare(code, otp.codeHash);
-    if (!matches) {
-      await this.prisma.otpVerification.update({
-        where: { id: otp.id },
-        data: { attempts: { increment: 1 } },
-      });
-      throw new OtpInvalidException();
-    }
+    if (!(await bcrypt.compare(code, otp.codeHash))) throw new OtpInvalidException();
 
-    await this.prisma.otpVerification.update({
-      where: { id: otp.id },
+    const consumed = await this.prisma.otpVerification.updateMany({
+      where: { id: otp.id, consumedAt: null },
       data: { consumedAt: new Date() },
     });
+    if (consumed.count === 0) throw new OtpInvalidException();
   }
 }

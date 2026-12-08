@@ -61,6 +61,17 @@ export class ChatService {
     }
     const { buyerId, sellerId } = parties;
 
+    if (userId === sellerId) {
+      const known =
+        (await this.prisma.orderItem.count({
+          where: { listingId: listing.id, sellerId, order: { buyerId } },
+        })) +
+        (await this.prisma.conversation.count({
+          where: { listingId: listing.id, sellerId, buyerId },
+        }));
+      if (!known) throw new ConversationForbiddenException();
+    }
+
     const conversation = await this.prisma.conversation.upsert({
       where: {
         listingId_buyerId_sellerId: conversationUniqueKey({
@@ -331,6 +342,15 @@ export class ChatService {
     conversationId: string,
   ): Promise<{ upToMessageId: string | null }> {
     await this.requireParticipant(readerId, conversationId);
+    await this.prisma.notification.updateMany({
+      where: {
+        userId: readerId,
+        type: NotificationType.NEW_MESSAGE,
+        readAt: null,
+        data: { path: ['conversationId'], equals: conversationId },
+      },
+      data: { readAt: new Date() },
+    });
     const unread = { conversationId, senderId: { not: readerId }, readAt: null };
     const latest = await this.prisma.message.findFirst({
       where: unread,

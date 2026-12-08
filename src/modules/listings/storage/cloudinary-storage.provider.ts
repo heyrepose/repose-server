@@ -12,6 +12,9 @@ import {
   SignedUpload,
 } from './image-storage.interface';
 
+/** No SVG or other formats that can carry scripts or attack image decoders. */
+const ALLOWED_FORMATS = 'jpg,jpeg,png,webp,heic,heif';
+
 /**
  * Cloudinary signed upload (server signs, browser uploads directly).
  * Prefer `CLOUDINARY_URL` (API environment variable from the console):
@@ -89,7 +92,7 @@ export class CloudinaryStorageProvider
     // file / cloud_name / resource_type / api_key.
     // @see https://cloudinary.com/documentation/authentication_signatures
     const signature = cloudinary.utils.api_sign_request(
-      { timestamp, folder, public_id: publicId },
+      { timestamp, folder, public_id: publicId, allowed_formats: ALLOWED_FORMATS },
       this.apiSecret,
     );
 
@@ -101,6 +104,7 @@ export class CloudinaryStorageProvider
       signature,
       folder,
       publicId,
+      allowedFormats: ALLOWED_FORMATS,
       uploadUrl: `https://api.cloudinary.com/v1_1/${this.cloudName}/image/upload`,
     };
   }

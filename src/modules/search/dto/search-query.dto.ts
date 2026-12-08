@@ -1,6 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
   IsArray,
   IsIn,
   IsNumber,
@@ -8,6 +9,7 @@ import {
   IsString,
   IsUUID,
   Max,
+  MaxLength,
   Min,
 } from 'class-validator';
 
@@ -25,11 +27,13 @@ export class SearchQueryDto {
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
+  @MaxLength(100)
   q?: string;
 
   @ApiPropertyOptional({ description: 'Category slug (preferred)' })
   @IsOptional()
   @IsString()
+  @MaxLength(80)
   category?: string;
 
   @ApiPropertyOptional({ description: 'Category UUID (optional alternative)' })
@@ -45,7 +49,9 @@ export class SearchQueryDto {
   @IsOptional()
   @Transform(toStringArray)
   @IsArray()
+  @ArrayMaxSize(30)
   @IsString({ each: true })
+  @MaxLength(80, { each: true })
   condition?: string[];
 
   @ApiPropertyOptional({
@@ -56,7 +62,9 @@ export class SearchQueryDto {
   @IsOptional()
   @Transform(toStringArray)
   @IsArray()
+  @ArrayMaxSize(30)
   @IsString({ each: true })
+  @MaxLength(80, { each: true })
   brand?: string[];
 
   @ApiPropertyOptional({
@@ -67,7 +75,9 @@ export class SearchQueryDto {
   @IsOptional()
   @Transform(toStringArray)
   @IsArray()
+  @ArrayMaxSize(30)
   @IsString({ each: true })
+  @MaxLength(80, { each: true })
   size?: string[];
 
   @ApiPropertyOptional()
@@ -94,6 +104,7 @@ export class SearchQueryDto {
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
+  @MaxLength(300)
   cursor?: string;
 
   @ApiPropertyOptional({ default: 20 })

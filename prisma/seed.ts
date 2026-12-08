@@ -1462,6 +1462,16 @@ async function main() {
   if (process.env.NODE_ENV === 'production') {
     throw new Error('Refusing to run full wipe seed in production');
   }
+  const dbHost = new URL(process.env.DATABASE_URL ?? 'postgresql://localhost').hostname;
+  if (
+    !['localhost', '127.0.0.1', 'postgres'].includes(dbHost) &&
+    process.env.ALLOW_DESTRUCTIVE_SEED !== '1'
+  ) {
+    throw new Error(
+      `This seed DELETES ALL DATA and creates accounts with a public password. ` +
+        `Database host "${dbHost}" is not local; set ALLOW_DESTRUCTIVE_SEED=1 only for a throwaway database.`,
+    );
+  }
   if (!REUSE_CLOUDINARY && !fs.existsSync(ASSETS_DIR)) {
     throw new Error(
       `Stitch assets folder not found: ${ASSETS_DIR}\n` +

@@ -1,3 +1,4 @@
+import { Throttle } from '@nestjs/throttler';
 import { Body, Controller, Get, Post } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -15,11 +16,13 @@ export class WalletController {
     return this.wallet.getWallet(userId);
   }
 
+  @Throttle({ default: { limit: 10, ttl: 3_600_000 } })
   @Post('onboard')
   onboard(@CurrentUser('id') userId: string) {
     return this.wallet.startOnboarding(userId);
   }
 
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @Post('withdraw')
   withdraw(@CurrentUser('id') userId: string, @Body() dto: WithdrawDto) {
     return this.wallet.withdraw(userId, dto.amountAed);

@@ -24,6 +24,10 @@ import {
 } from './payments.errors';
 import { toSessionState } from './stripe-payment.provider';
 
+/** Thrown inside the fulfilment transaction to roll it back. */
+class AlreadyApplied extends Error {}
+class ListingGone extends Error {}
+
 export interface CheckoutStart {
   url: string;
   expiresAt: string;
@@ -325,52 +329,71 @@ export class PaymentsService {
       return;
     }
 
-    const claimed = await this.prisma.payment.updateMany({
-      where: {
-        id: payment.id,
-        status: { in: [PaymentStatus.REQUIRES_ACTION, PaymentStatus.FAILED] },
-      },
-      data: {
-        status: PaymentStatus.CAPTURED,
-        capturedAt: new Date(),
-        providerIntentId: session.paymentIntentId,
-        failureReason: null,
-      },
-    });
-    if (claimed.count === 0) return; // already processed
+    const capture = {
+      status: PaymentStatus.CAPTURED,
+      capturedAt: new Date(),
+      providerIntentId: session.paymentIntentId,
+      failureReason: null,
+    };
+    const unclaimed = {
+      id: payment.id,
+      status: { in: [PaymentStatus.REQUIRES_ACTION, PaymentStatus.FAILED] },
+    };
 
     // Money arrived for something we can no longer sell (cancelled order, or another buyer
     // got the listing first) → give it back instead of taking payment for nothing.
-    const unfulfillable =
-      payment.order.status !== OrderStatus.PENDING_PAYMENT ||
-      payment.order.items.some((i) => i.listing.status !== ListingStatus.ACTIVE);
-    if (unfulfillable) {
+    const refundInstead = async () => {
+      const claimed = await this.prisma.payment.updateMany({
+        where: unclaimed,
+        data: capture,
+      });
+      if (claimed.count === 0) return;
       await this.refundUnfulfillable(payment.id, payment.orderId, payment.order.buyerId, session);
+    };
+
+    if (payment.order.status !== OrderStatus.PENDING_PAYMENT) {
+      await refundInstead();
       return;
     }
 
-    await this.stateMachine.transition(
-      payment.orderId,
-      OrderStatus.PAID_HELD,
-      null,
-      'Payment captured',
-    );
+    // The payment, the order and the listings change together or not at all. Claiming each
+    // listing here means two buyers paying at once can never both get it.
+    try {
+      await this.stateMachine.transition(
+        payment.orderId,
+        OrderStatus.PAID_HELD,
+        null,
+        'Payment captured',
+        undefined,
+        async (tx) => {
+          const claimed = await tx.payment.updateMany({ where: unclaimed, data: capture });
+          if (claimed.count === 0) throw new AlreadyApplied();
+          for (const item of payment.order.items) {
+            const sold = await tx.listing.updateMany({
+              where: { id: item.listingId, status: ListingStatus.ACTIVE },
+              data: { status: ListingStatus.SOLD, soldAt: new Date() },
+            });
+            if (sold.count === 0) throw new ListingGone();
+            await tx.user.update({
+              where: { id: item.sellerId },
+              data: { itemsSoldCount: { increment: 1 } },
+            });
+          }
+        },
+      );
+    } catch (err) {
+      if (err instanceof AlreadyApplied) return;
+      if (err instanceof ListingGone) {
+        await refundInstead();
+        return;
+      }
+      throw err;
+    }
 
-    const now = new Date();
     const listingIds: string[] = [];
     for (const item of payment.order.items) {
       listingIds.push(item.listingId);
-      const result = await this.prisma.listing.updateMany({
-        where: { id: item.listingId, status: ListingStatus.ACTIVE },
-        data: { status: ListingStatus.SOLD, soldAt: now },
-      });
-      if (result.count > 0) {
-        this.events.emit(ListingEvents.Removed, { listingId: item.listingId });
-        await this.prisma.user.update({
-          where: { id: item.sellerId },
-          data: { itemsSoldCount: { increment: 1 } },
-        });
-      }
+      this.events.emit(ListingEvents.Removed, { listingId: item.listingId });
 
       await this.notifications.dispatch({
         userId: item.sellerId,
@@ -472,6 +495,11 @@ export class PaymentsService {
         ? obj.payment_intent
         : (obj.payment_intent as { id?: string } | undefined)?.id;
     if (!paymentIntentId) return;
+    // Stripe sends this event for partial refunds too; those don't undo the sale.
+    if (obj.refunded === false) {
+      this.logger.warn(`Partial refund on ${paymentIntentId}: order left as it is`);
+      return;
+    }
 
     const payment = await this.prisma.payment.findFirst({
       where: { providerIntentId: paymentIntentId },

@@ -58,6 +58,7 @@ describe('TokensService', () => {
       new JwtService({}),
       redis as unknown as RedisService,
       config as never,
+      { emit: jest.fn() } as never,
     );
   });
 

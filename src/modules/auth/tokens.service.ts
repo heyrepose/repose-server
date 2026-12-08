@@ -1,11 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { JwtService } from '@nestjs/jwt';
 import { createHash, randomBytes } from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
 import { RedisService } from '../../redis/redis.service';
 import type { AppConfig } from '../../config/configuration';
 import { RefreshInvalidException } from './auth.errors';
+import { AuthEvents } from './auth.events';
 import type { JwtPayload } from './strategies/jwt.strategy';
 
 export interface TokenPair {
@@ -46,6 +48,7 @@ export class TokensService {
     private readonly jwt: JwtService,
     private readonly redis: RedisService,
     private readonly config: ConfigService<AppConfig, true>,
+    private readonly events: EventEmitter2,
   ) {}
 
   private accessSignOptions() {
@@ -221,6 +224,8 @@ export class TokensService {
   async invalidateAccessTokens(userId: string): Promise<void> {
     const ttl = this.config.get('JWT_ACCESS_TTL', { infer: true }) + 60;
     await this.redis.set(this.minIatKey(userId), String(Math.floor(Date.now() / 1000)), ttl);
+    // Open WebSockets are closed too (see ChatGateway).
+    this.events.emit(AuthEvents.AccessRevoked, { userId });
   }
 
   /** True if an access token with this `iat` was issued before the user's last invalidation. */
